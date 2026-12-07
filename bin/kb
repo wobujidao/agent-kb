@@ -480,6 +480,8 @@ def cmd_update(a, cur):
     new_body = read_body(a.body) if a.body is not None else None
     secret_gate(title=a.title, body=new_body, why=a.why)
     sets, p = [], []
+    if a.source is not None and r["source"]:   # --source appends, as in `kb doc update` (the first source is evidence too)
+        a.source = r["source"] if a.source in r["source"] else f"{r['source']}; {a.source}"
     for f in ("title", "why", "keywords", "source", "priority", "review_by"):
         v = getattr(a, f)
         if v is not None: sets.append(f"{f}=%s"); p.append(v)

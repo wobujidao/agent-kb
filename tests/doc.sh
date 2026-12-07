@@ -205,6 +205,10 @@ out="$(kb supersede "$ID" --body "tok $FAKE_TOKEN" --source x --author tester 2>
 out="$(kb add --kind fact --key sec.entry2 --title "sha is $(printf 'ab%.0s' $(seq 32))" --body b --keywords "тест" --area infra --author tester 2>&1)"; [ $? = 4 ] && ok "secret gate: 64-hex key in an entry title" || bad "gate hex: $out"
 { [ "$(sql "select count(*) from kb_entry")" = "$ents0" ] && [ "$(sql "select count(*) from kb_doc")" = "$docs0" ]; } && ok "secret gate: nothing was written" || bad "gate wrote rows"
 [ "$(sql "select status from kb_entry where id=$ID")" = active ] && ok "secret gate: the entry is untouched" || bad "entry changed"
+# kb update --source appends like kb doc update (the first source is evidence too)
+sql "update kb_entry set source='orig src' where id=$ID" >/dev/null
+kb update "$ID" --source "ref 8" --note t >/dev/null 2>&1; kb update "$ID" --source "ref 8" --note t >/dev/null 2>&1
+[ "$(sql "select source from kb_entry where id=$ID")" = "orig src; ref 8" ] && ok "kb update --source appends, no duplicate" || bad "entry source: $(sql "select source from kb_entry where id=$ID")"
 
 python3 - >"$T/big.md" <<'PY'
 import random
