@@ -70,7 +70,7 @@ print(json.dumps({"prompt": "\n".join(tags)}))
 PY
 }
 inbox_line() { "$KB" -p smoketest inbox -n 200 --full 2>&1 | grep "TG $1 "; }
-P=$(tagprompt 7003 "" "как зайти на сиай два" 7004 'attachment_kind="voice" attachment_file_id="AgAD1" attachment_mime="audio/ogg"' "(voice message)" \
+P=$(tagprompt 7003 "" "как зайти на тестовый сервер" 7004 'attachment_kind="voice" attachment_file_id="AgAD1" attachment_mime="audio/ogg"' "(voice message)" \
     7005 'image_path="/tmp/x.jpg" attachment_kind="photo"' "смотри скрин" \
     7006 "" "пароль: используй openssl, а в файле -----BEGIN PRIVATE KEY----- только заголовок; risk-aaaaaaaaaaaaaaaaaaaaaa; пароль Hunter2024x; секрет=AbCd1234efgh; pass: x9\$kQ2zzz")
 printf '%s' "$P" | KB_INBOX_PROJECT=smoketest "$KB" hook-prompt >/dev/null 2>&1

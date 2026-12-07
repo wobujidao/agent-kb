@@ -10,3 +10,10 @@ kb.env
 backups/
 __pycache__/
 *.pyc
+*.env
+.env.*
+globals.sql
+SHA256SUMS
+*.kdbx
+inbox-spool.jsonl*
+.claude/settings.local.json
