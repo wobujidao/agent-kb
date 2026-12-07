@@ -1051,19 +1051,22 @@ def cmd_review_queue(a, cur):
 def cmd_embed_missing(a, cur):
     cur.execute("SELECT id, title, keywords, body FROM kb_entry WHERE embedding IS NULL AND status IN ('active','proposed') ORDER BY id")
     rows, done = cur.fetchall(), 0
-    for i in range(0, len(rows), 32):
-        chunk = rows[i:i + 32]
+    cur.connection.commit()   # end the read transaction: nothing is held open while kb-embed works
+    for i in range(0, len(rows), EMBED_BATCH):
+        chunk = rows[i:i + EMBED_BATCH]
         v = embed([passage_text(r["title"], r["keywords"], r["body"]) for r in chunk], timeout=120)
         if not v:
             sys.exit(f"kb-embed unreachable after {done}")
         for r, vec in zip(chunk, v):
             cur.execute("UPDATE kb_entry SET embedding=%s::vector WHERE id=%s", (str(vec), r["id"]))
         done += len(chunk)
+        cur.connection.commit()   # per batch: rows are not locked for the whole run and a failure keeps finished batches
     print(f"embedded {done}")
     if has_docs(cur):    # doc chunks of the CURRENT version of active docs (replaced versions stay unembedded on purpose)
         cur.execute("""SELECT c.id, d.title, c.text FROM kb_doc_chunk c JOIN kb_doc d ON d.id=c.doc_id AND d.version=c.version
                        WHERE c.embedding IS NULL AND d.status='active' ORDER BY c.id""")
         rows, ndoc = cur.fetchall(), 0
+        cur.connection.commit()
         for i in range(0, len(rows), EMBED_BATCH):
             chunk = rows[i:i + EMBED_BATCH]
             v = embed([doc_passage(r["title"], r["text"]) for r in chunk], timeout=120)

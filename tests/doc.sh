@@ -154,6 +154,38 @@ if [ $EMBED = 1 ]; then
   [ "$(sql "select count(*) from kb_doc_chunk c join kb_doc d on d.id=c.doc_id and d.version=c.version where c.embedding is null")" = 0 ] && ok "no current chunk is left without a vector" || bad "embed-missing left NULLs"
 fi
 
+# 7b. embed-missing commits entries per batch: a failure midway keeps the batches already done
+python3 - "$T/stub.port" <<'PY2' &
+import http.server, json, sys
+calls = 0
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        global calls
+        calls += 1
+        n = len(json.loads(self.rfile.read(int(self.headers["Content-Length"])))["texts"])
+        if calls > 1:
+            self.send_response(500); self.end_headers(); return
+        b = json.dumps({"vectors": [[0.01] * 1024 for _ in range(n)]}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+open(sys.argv[1], "w").write(str(s.server_address[1]))
+s.serve_forever()
+PY2
+STUB=$!; for _ in $(seq 50); do [ -s "$T/stub.port" ] && break; sleep 0.1; done
+sql "insert into kb_entry(project,kind,topic_key,area,title,body,keywords,source,author,priority,review_by)
+     select project,kind,'emb.batch.'||g,area,title||' '||g,body,keywords,source,author,priority,review_by
+     from kb_entry, generate_series(1,40) g where id=(select min(id) from kb_entry where status='active')" >/dev/null
+sql "create table emb_backup as select id, embedding from kb_entry where status in ('active','proposed')" >/dev/null
+sql "update kb_entry set embedding=null where status in ('active','proposed')" >/dev/null
+nall=$(sql "select count(*) from kb_entry where embedding is null and status in ('active','proposed')")
+out="$(KB_EMBED_URL="http://127.0.0.1:$(cat "$T/stub.port")/embed" adm embed-missing 2>&1)"
+kill $STUB 2>/dev/null; wait $STUB 2>/dev/null
+nleft=$(sql "select count(*) from kb_entry where embedding is null and status in ('active','proposed')")
+{ [ "$nall" -gt 16 ] && [ "$nleft" -lt "$nall" ] && [ "$nleft" -gt 0 ]; } && ok "embed-missing: batches done before a failure are committed ($((nall-nleft)) of $nall kept)" || bad "embed-missing per-batch commit: all=$nall left=$nleft out=${out:0:150}"
+sql "update kb_entry e set embedding=b.embedding from emb_backup b where b.id=e.id; drop table emb_backup;
+     update kb_entry set status='archived' where topic_key like 'emb.batch.%'" >/dev/null
+
 # 8. archive
 out="$(kb doc archive offline --note "test" 2>&1)"; [[ "$out" == *"archived"* ]] && ok "doc archive" || bad "archive: $out"
 out="$(kb doc list 2>&1)"; [[ "$out" != *"offline"* ]] && ok "archived doc leaves the default list" || bad "archived listed"
