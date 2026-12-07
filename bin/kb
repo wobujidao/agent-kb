@@ -1,0 +1,1806 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["psycopg[binary]>=3.2"]
+# ///
+"""kb — agent knowledge DB CLI: search, write, lifecycle and Claude Code hooks.
+
+Rule enforced here: at most ONE active entry per (project, topic_key). A changed rule is
+SUPERSEDED, never added beside the old one. Nothing is ever deleted, hidden or expired automatically.
+
+Configuration: environment variables, optionally read from $KB_CONFIG_DIR/kb.env (see kb.env.example; real
+environment wins over the file). Runtime connects as the non-superuser role kb_app (password file
+$KB_APP_PGPASS); admin commands (migrate, garden, embed-missing, export) and KB_ADMIN=1 use the superuser
+(password file $KB_ADMIN_PGPASS). KB_DSN overrides both.
+Hooks (core --hook, hook-prompt, subagent-context) never fail the session: on any error they print ONE
+"KB unavailable" line, append to $KB_STATE_DIR/hook-errors.log and exit 0. Schema: schema/NNN-*.sql via `kb migrate`.
+Tests: tests/run-tests.sh (a throw-away database; run it before every change to this file: it IS the live hook).
+"""
+import argparse, datetime as dt, io, json, os, random, re, secrets, signal, sys, time
+from pathlib import Path
+import psycopg
+from psycopg import sql as pgsql
+from psycopg.rows import dict_row
+
+XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+XDG_STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+XDG_DATA = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+CONF = Path(os.environ["KB_CONFIG_DIR"]) if os.environ.get("KB_CONFIG_DIR") else XDG_CONFIG / "kb"
+
+
+def load_env_file(path):
+    """KEY=VALUE lines (optional `export `, optional quotes, $VAR / ~ expanded). Variables that are already in the
+    environment win. Hooks run without a login shell, so the CLI reads its own config file."""
+    try:
+        text = Path(path).read_text()
+    except OSError:
+        return
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = re.sub(r"^export\s+", "", line)
+        k, sep, v = line.partition("=")
+        k, v = k.strip(), v.strip()
+        if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) or k in os.environ:
+            continue
+        if v[:1] in ("\"", "'") and v.find(v[0], 1) > 0:
+            v = v[1:v.find(v[0], 1)]            # quoted: everything up to the closing quote, a trailing comment is dropped
+        else:
+            v = v.split(" #")[0].strip()
+        os.environ[k] = os.path.expandvars(os.path.expanduser(v))
+
+
+load_env_file(os.environ.get("KB_ENV_FILE") or CONF / "kb.env")
+
+REVIEW_DAYS = {"state": 14, "lesson": 90, "fact": 90, "procedure": 180, "decision": 365,
+               "pointer": 180, "rule": None, "stand": None}
+KINDS = list(REVIEW_DAYS)
+CORE_CAP = int(os.environ.get("KB_CORE_CAP", "8000"))     # chars injected at SessionStart (hook field hard cap is 10 000)
+SUBAGENT_CAP = 4000  # chars injected into a subagent at SubagentStart
+PROMPT_CAP = 2400    # chars injected per prompt
+FULL_N = 2           # entries injected with full text per prompt
+HOOK_FULL_RANK = float(os.environ.get("KB_HOOK_FULL_RANK", "0.6"))  # min rank for full-text injection
+HOOK_MIN_RANK = float(os.environ.get("KB_HOOK_MIN_RANK", "0.3"))  # below this a match is noise
+KB_HOME = Path(os.environ.get("KB_HOME") or Path(__file__).resolve().parent.parent)   # repo root (schema/)
+SCHEMA_DIR = KB_HOME / "schema"
+STATE_DIR = Path(os.environ["KB_STATE_DIR"]) if os.environ.get("KB_STATE_DIR") else XDG_STATE / "kb"
+EXPORT_DIR = Path(os.environ["KB_EXPORT_DIR"]) if os.environ.get("KB_EXPORT_DIR") else XDG_DATA / "kb" / "export"
+ERR_LOG = STATE_DIR / "hook-errors.log"
+SPOOL = STATE_DIR / "inbox-spool.jsonl"
+ADMIN_CMDS = {"migrate", "garden", "embed-missing", "export"}   # these (or KB_ADMIN=1) connect as the superuser
+# Owner = the human whose instructions outrank everything else. Their messages are archived in kb_inbox when the
+# channel tag carries one of these user ids (comma-separated). Empty = the inbox archive is off.
+OWNER_IDS = {x.strip() for x in os.environ.get("KB_OWNER_IDS", "").split(",") if x.strip()}
+# An owner's "yes" (kb approve --source ...) must cite a message reference matching this regex.
+REF_RX = re.compile(os.environ.get("KB_REF_REGEX", r"\b(?:TG|MSG)\s*#?\d{3,}\b"), re.I)
+# Optional write-time rule for --keywords (e.g. "[а-яё]" to demand Cyrillic words next to English entries). Empty = off.
+KEYWORDS_REQUIRE = os.environ.get("KB_KEYWORDS_REQUIRE_REGEX", "")
+KEYWORDS_HINT = os.environ.get("KB_KEYWORDS_REQUIRE_HINT", "the words your owner uses when asking")
+KB_BIN = os.environ.get("KB_BIN") or os.path.abspath(sys.argv[0])   # how agents should call this CLI (full path)
+HOW_TO = (f"`{KB_BIN} search <words>` · `{KB_BIN} show <id>` · `{KB_BIN} list --area <area>`")
+TRUST = "agent-written unless author=owner; verify anything surprising"
+ROLE = os.environ.get("KB_AUTHOR", "")    # identity of this process (the weekly job runs as weekly-hygiene)
+WATCHDOG_S = int(os.environ.get("KB_HOOK_WATCHDOG", "8"))
+EMBED_OK = True      # flipped to False by embed() when kb-embed does not answer; hooks then add a footer
+
+
+def project_map():
+    """KB_PROJECT_MAP="/path/a=proj-a;/path/b=proj-b": the project is chosen by the working directory (longest prefix)."""
+    out = {}
+    for pair in os.environ.get("KB_PROJECT_MAP", "").split(";"):
+        root, sep, name = pair.partition("=")
+        if sep and root.strip() and name.strip():
+            out[os.path.expanduser(root.strip()).rstrip("/")] = name.strip()
+    return out
+
+
+def project_default():
+    if os.environ.get("KB_PROJECT"):
+        return os.environ["KB_PROJECT"]
+    cwd = os.getcwd()
+    for root, name in sorted(project_map().items(), key=lambda kv: -len(kv[0])):
+        if cwd == root or cwd.startswith(root + "/"):
+            return name
+    return os.environ.get("KB_DEFAULT_PROJECT", "global")
+
+
+def admin_pgpass():
+    return Path(os.environ.get("KB_ADMIN_PGPASS") or CONF / "pgpass")
+
+
+def app_pgpass():
+    return Path(os.environ.get("KB_APP_PGPASS") or CONF / "app.pgpass")
+
+
+def connect(admin=False):
+    """Runtime sessions connect as the non-superuser kb_app (no DELETE/DDL). Admin commands use the superuser."""
+    dsn = os.environ.get("KB_DSN")
+    if not dsn:
+        if admin or os.environ.get("KB_ADMIN"):
+            pw = admin_pgpass().read_text().strip()
+            user = os.environ.get("KB_DB_ADMIN_USER", "kb")
+        else:
+            pw = app_pgpass().read_text().strip()
+            user = "kb_app"
+        dsn = (f"host={os.environ.get('KB_DB_HOST', '127.0.0.1')} port={os.environ.get('KB_DB_PORT', '5439')} "
+               f"dbname={os.environ.get('KB_DB_NAME', 'kb')} user={user} password={pw} connect_timeout=3")
+    return psycopg.connect(dsn, row_factory=dict_row, autocommit=False)
+
+
+def event(cur, entry_id, action, actor, note=None):
+    cur.execute("INSERT INTO kb_event(entry_id,action,actor,note) VALUES (%s,%s,%s,%s)",
+                (entry_id, action, actor, note))
+
+
+def review_date(kind, explicit):
+    if explicit:
+        return explicit
+    d = REVIEW_DAYS.get(kind)
+    if not d:
+        return None
+    # jitter (0..12 %) so a bulk import never lands on one review date again
+    return (dt.date.today() + dt.timedelta(days=d + random.randint(0, max(1, d // 8)))).isoformat()
+
+
+def fmt_line(r):
+    flag = {"core": "★", "normal": " ", "low": "·"}[r["priority"]]
+    st = "" if r["status"] == "active" else f" [{r['status']}]"
+    return f"#{r['id']}{flag}{r['kind'][:4]:4} {r['topic_key']}: {r['title']}{st}"
+
+
+def fmt_full(r):
+    out = [fmt_line(r), r["body"]]
+    if r.get("why"):
+        out.append(f"why: {r['why']}")
+    meta = [f"project={r['project']}", f"author={r['author']}", f"area={','.join(r['area']) or '-'}",
+            f"valid_from={r['valid_from']:%Y-%m-%d}"]
+    if r.get("source"): meta.append(f"source={r['source']}")
+    if r.get("review_by"): meta.append(f"review_by={r['review_by']}")
+    if r.get("last_verified"): meta.append(f"verified={r['last_verified']:%Y-%m-%d}")
+    if r.get("superseded_by"): meta.append(f"superseded_by=#{r['superseded_by']}")
+    if r.get("doc_ids"): meta.append("docs=" + ",".join(f"#{i}" for i in r["doc_ids"]))   # `kb doc show <id>`
+    out.append("  " + "  ".join(meta))
+    return "\n".join(out)
+
+
+def bump_injected(cur, ids):
+    """A hook put the entry in front of the agent (says nothing about whether it was needed)."""
+    if ids and not os.environ.get("KB_NO_HITS"):
+        cur.execute("UPDATE kb_entry SET hits_injected=hits_injected+1, last_hit_at=now() WHERE id = ANY(%s)", (list(ids),))
+
+
+def bump_used(cur, ids):
+    """Somebody explicitly opened the entry (`kb show`). KB_NO_HITS=1 (maintenance jobs) disables counting."""
+    if ids and not os.environ.get("KB_NO_HITS"):
+        cur.execute("UPDATE kb_entry SET hits_used=hits_used+1, last_used_at=now() WHERE id = ANY(%s)", (list(ids),))
+
+
+STOP = set("""вот видишь именно поэтому нужно надо чтобы это этот эта эти так также тоже далее где когда какой какая какие
+что как кто все всё всех весь тебе тебя тебя мне меня мой моя наш нас нам вам вас они она оно его ему или если еще ещё
+уже очень можно может будет будут было были есть нет да ну просто давай давайте сделать сделай делать сейчас потом тогда
+сразу обрати внимание причём причем смотри слушай хорошо ладно спасибо привет пожалуйста вообще именно которые который
+the and for with that this from have has was are you your can should would will not but all any how what when where why
+please just make need about into than then them they there here also
+быть должна должен должно должны мои мой свои свой потому наверное типа короче значит вроде какие-то какой-то
+что-то кто-то где-то как-то момент моменты повторные слова-паразиты слова слово нибудь либо ведь даже лишь
+ещё более менее самое самый просто реально конкретно вопрос понял понимаешь знаешь думаю говорю""".split())
+
+
+def tsquery_from_text(text, max_terms=24):
+    words = re.findall(r"[\w][\w.-]{2,}", text.lower())
+    seen, terms = set(), []
+    for w in words:
+        w = w.strip(".-")
+        if len(w) < 3 or w in seen or w in STOP:
+            continue
+        seen.add(w)
+        if re.search(r"\d", w):
+            # IPs, versions, ids, hostnames with digits: match the whole token, no stemming
+            terms.append("'" + w.replace("'", "") + "':*")
+        else:
+            # crude stemming for Russian/English: prefix match on first 6 chars
+            stem = w[:6] if len(w) > 6 else w
+            terms.append(re.sub(r"[^\w]", "", stem) + ":*")
+        if len(terms) >= max_terms:
+            break
+    return " | ".join(t for t in terms if t != ":*")
+
+
+def entities_from_text(text):
+    """Hostnames, IPs, ids, versions: tokens with a digit or an inner dash/dot (build-server-2, 203.0.113.7, runner-04)."""
+    out = []
+    for w in re.findall(r"[\w][\w.-]{2,}", text.lower()):
+        w = w.strip(".-")
+        if (re.search(r"\d", w) or re.search(r"\w[-.]\w", w)) and w not in out and w not in STOP:
+            out.append(w.replace("'", ""))
+    return out[:8]
+
+
+ENTITY_BOOST = 3.0   # each matched entity adds this to the rank: exact names beat common words
+
+
+def lexical_search(cur, project, text, limit, statuses=("active",), min_rank=0.0):
+    q = tsquery_from_text(text)
+    if not q:
+        return []
+    ents = entities_from_text(text)
+    boost = " + ".join(f"%(b)s * (fts @@ to_tsquery('simple', %(e{i})s))::int" for i in range(len(ents))) or "0"
+    params = dict(q=q, projects=[project, "global"], st=list(statuses), lim=limit, mr=min_rank, b=ENTITY_BOOST)
+    for i, e in enumerate(ents):
+        params[f"e{i}"] = f"'{e}'"
+    cur.execute(f"""
+      SELECT * FROM (
+        SELECT *, (ts_rank_cd(fts, to_tsquery('simple', %(q)s)) + {boost})::float8 AS rank
+        FROM kb_entry
+        WHERE project = ANY(%(projects)s) AND status = ANY(%(st)s) AND fts @@ to_tsquery('simple', %(q)s)
+      ) s WHERE rank >= %(mr)s
+      ORDER BY rank DESC, priority='core' DESC, id DESC LIMIT %(lim)s""", params)
+    rows = {r["id"]: r for r in cur.fetchall()}
+    # always merge fuzzy matches (voice-transcription typos); an entry matched both ways gets both scores
+    for r in fuzzy_search(cur, project, text, limit, statuses, set()):
+        if r["id"] in rows:
+            rows[r["id"]]["rank"] += r["rank"]
+        elif r["rank"] >= min_rank:
+            rows[r["id"]] = r
+    return sorted(rows.values(), key=lambda r: (-r["rank"], r["priority"] != "core", -r["id"]))[:limit]
+
+
+EMBED_URL = os.environ.get("KB_EMBED_URL", "http://127.0.0.1:8411/embed")
+VEC_MIN = float(os.environ.get("KB_VEC_MIN", "0.82"))     # calibrated for multilingual-e5-large: relevant hits 0.83-0.87, off-topic top-1 0.74-0.81. Cosine below this = not relevant. Recalibrate per model
+VEC_STRONG = float(os.environ.get("KB_VEC_STRONG", "0.85"))  # at/above this the hint shows the full entry
+RRF_K = 20
+
+
+def embed(texts, timeout=2.0):
+    """Vectors from the local kb-embed service; None if it is down (search then falls back to lexical only)."""
+    import urllib.request
+    global EMBED_OK
+    try:
+        req = urllib.request.Request(EMBED_URL, data=json.dumps({"texts": texts}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)["vectors"]
+    except Exception:
+        EMBED_OK = False
+        return None
+
+
+def passage_text(title, keywords, body):
+    # multilingual-e5-large wants "passage: "/"query: " prefixes. Title+keywords only: on a small bench of
+    # conversational non-English queries against English entries this put the target first in 5/6 cases, embedding
+    # the full text with body only in 3/6. The body stays lexical (FTS).
+    return f"passage: {title}\n{keywords or ''}"
+
+
+def set_embedding(cur, entry_id):
+    cur.execute("SELECT title, keywords, body FROM kb_entry WHERE id=%s", (entry_id,))
+    r = cur.fetchone()
+    v = embed([passage_text(r["title"], r["keywords"], r["body"])])
+    if v:
+        cur.execute("UPDATE kb_entry SET embedding=%s::vector WHERE id=%s", (str(v[0]), entry_id))
+    return bool(v)
+
+
+def vector_search(cur, project, qvec, limit, statuses):
+    cur.execute("""SELECT *, (1 - (embedding <=> %(v)s::vector))::float8 AS sim FROM kb_entry
+                   WHERE project = ANY(%(p)s) AND status = ANY(%(st)s) AND embedding IS NOT NULL
+                   ORDER BY embedding <=> %(v)s::vector LIMIT %(lim)s""",
+                dict(v=str(qvec), p=[project, "global"], st=list(statuses), lim=limit))
+    return cur.fetchall()
+
+
+_EMBED = object()   # sentinel: "embed the query inside search()"
+
+
+def search(cur, project, text, limit, statuses=("active",), min_rank=0.0, qv=_EMBED):
+    """Hybrid search: lexical (FTS + exact-entity boost + fuzzy) and semantic (vectors), fused by reciprocal rank.
+    An entry is kept if it is lexically relevant (rank >= min_rank) or semantically close (sim >= VEC_MIN).
+    qv: a ready `embed()` result for f"query: {text}" (None = service down); default embeds here."""
+    lex = lexical_search(cur, project, text, 20, statuses, 0.0)
+    if qv is _EMBED:
+        qv = embed([f"query: {text}"])
+    vec = vector_search(cur, project, qv[0], 20, statuses) if qv else []
+    ents = entities_from_text(text)
+    out = {}
+    for pos, r in enumerate(lex):
+        r = dict(r); r["lex"] = r["rank"]; r["sim"] = None; r["score"] = 1.0 / (RRF_K + pos)
+        out[r["id"]] = r
+    for pos, r in enumerate(vec):
+        if r["id"] in out:
+            out[r["id"]]["sim"] = r["sim"]; out[r["id"]]["score"] += 1.0 / (RRF_K + pos)
+        else:
+            r = dict(r); r["lex"] = 0.0; r["score"] = 1.0 / (RRF_K + pos); out[r["id"]] = r
+    res = []
+    for r in out.values():
+        hay = f"{r['title']} {r['keywords'] or ''} {r['body']}".lower()
+        r["ents"] = sum(1 for e in ents if e in hay)
+        r["score"] += 0.03 * r["ents"]
+        if r["lex"] >= min_rank or (r["sim"] is not None and r["sim"] >= VEC_MIN) or min_rank == 0.0:
+            r["rank"] = r["score"]
+            res.append(r)
+    res.sort(key=lambda r: (-r["score"], r["priority"] != "core", -r["id"]))
+    return res[:limit]
+
+
+def is_strong(r):
+    """Worth injecting in full: exact entity hit, close meaning, or a strong lexical match."""
+    return r.get("ents", 0) > 0 or (r.get("sim") or 0) >= VEC_STRONG or r.get("lex", 0) >= HOOK_FULL_RANK * 5
+
+
+def fuzzy_search(cur, project, text, limit, statuses, exclude):
+    """Fallback for voice-transcription errors ("райнер" ~ "раннер"): trigram word similarity of each query word
+    against title + keywords. Rank = number of matched words (scaled down to stay below FTS matches)."""
+    words = [w for w in re.findall(r"[\w][\w-]{3,}", text.lower()) if w not in STOP][:12]
+    if not words or limit <= 0:
+        return []
+    expr = " + ".join(f"(%(w{i})s <%% (title || ' ' || coalesce(keywords,'')))::int" for i in range(len(words)))
+    params = {f"w{i}": w for i, w in enumerate(words)}
+    params.update(projects=[project, "global"], st=list(statuses), lim=limit, ex=list(exclude) or [0])
+    cur.execute("SET LOCAL pg_trgm.word_similarity_threshold = 0.45")
+    cur.execute(f"""SELECT * FROM (SELECT *, (1.5 * ({expr}))::float8 AS rank FROM kb_entry
+                    WHERE project = ANY(%(projects)s) AND status = ANY(%(st)s) AND id <> ALL(%(ex)s)) s
+                    WHERE rank >= 1.0 ORDER BY rank DESC, id DESC LIMIT %(lim)s""", params)
+    return cur.fetchall()
+
+
+# ---------------------------------------------------------------- commands
+def cmd_search(a, cur):
+    text = " ".join(a.words)
+    qv = embed([f"query: {text}"])    # one embedding for both the entries and the docs section
+    rows = search(cur, a.project, text, a.n,
+                  ("active", "superseded", "archived", "expired", "proposed") if a.all else ("active",), qv=qv)
+    for r in rows:
+        print((f"[{r['score']:.3f} lex={r['lex']:.1f} sim={(r['sim'] or 0):.2f} ent={r['ents']}] " if os.environ.get("KB_DEBUG") else "") + (fmt_full(r) if a.full else fmt_line(r)))
+    docs = []
+    if not a.no_docs:
+        try:    # a failure here (docs not migrated yet, ...) must never break the entry search
+            with cur.connection.transaction():
+                docs = search_docs(cur, a.project, text, 3, qv=qv, strict=True)
+        except Exception:
+            docs = []
+    if docs:
+        print("-- docs (`kb doc show <id>`, `kb doc search`):")
+        for d in docs:
+            print(fmt_doc_hit(d))
+    if not rows and not docs:
+        print("(nothing found — try other words, `kb list --area X`, or grep the archive)")
+
+
+def cmd_show(a, cur):
+    cur.execute("SELECT * FROM kb_entry WHERE id = ANY(%s) ORDER BY id", (a.ids,))
+    rows = cur.fetchall()
+    bump_used(cur, [r["id"] for r in rows if r["status"] == "active"])
+    print("\n\n".join(fmt_full(r) for r in rows) or "(no such id)")
+    ids = sorted({i for r in rows for i in (r.get("doc_ids") or [])})
+    if ids:
+        cur.execute("SELECT id, kind, slug, title FROM kb_doc WHERE id = ANY(%s) ORDER BY id", (ids,))
+        print("\ndocs referenced (`kb doc show <id>`):")
+        for d in cur.fetchall():
+            print(f"  doc#{d['id']} [{d['kind']}] {d['slug']}: {d['title']}")
+
+
+def cmd_list(a, cur):
+    sql, p = "SELECT * FROM kb_entry WHERE project = ANY(%s)", [[a.project, "global"]]
+    if a.kind: sql += " AND kind=%s"; p.append(a.kind)
+    if a.area: sql += " AND %s = ANY(area)"; p.append(a.area)
+    sql += " AND status=%s"; p.append(a.status)
+    if a.priority: sql += " AND priority=%s"; p.append(a.priority)
+    cur.execute(sql + " ORDER BY topic_key", p)
+    for r in cur.fetchall():
+        print(fmt_line(r))
+
+
+def read_body(v):
+    return sys.stdin.read().strip() if v == "-" else v
+
+
+def check_owner(a):
+    if getattr(a, "propose", False):
+        return "proposed"   # ambiguous statement: waits for the owner's explicit yes (`kb approve <id>`)
+    if a.author == "owner" and not a.source:
+        return "proposed"   # owner rules need a message ref as proof; otherwise only a proposal
+    return "active"
+
+
+VERDICT_RX = re.compile(r"(^|[.-])(no|not|never|dont|do-not|stop|avoid|must|always)(-|$)")
+
+
+def lint(cur, project, key, area, keywords, force):
+    """Write-time quality gate. Returns a list of problems (empty = ok)."""
+    errs = []
+    if key and VERDICT_RX.search(key) and not force:
+        errs.append(f"topic_key '{key}' names a verdict; name the SUBJECT instead (e.g. ci.build-server.runner-count), "
+                    f"because the verdict may change but the key cannot")
+    if area is not None:
+        cur.execute("SELECT name FROM kb_areas WHERE project=%s", (project,))
+        vocab = {r["name"] for r in cur.fetchall()}
+        if vocab:
+            bad = [x for x in area if x not in vocab]
+            if bad or not area:
+                errs.append(f"--area must be 1-3 of: {' '.join(sorted(vocab))} (got {area or 'nothing'}); "
+                            f"put finer tags into --keywords")
+    if KEYWORDS_REQUIRE and keywords is not None and not re.search(KEYWORDS_REQUIRE, keywords.lower()):
+        errs.append(f"--keywords must include {KEYWORDS_HINT} (it must match KB_KEYWORDS_REQUIRE_REGEX={KEYWORDS_REQUIRE})")
+    return errs
+
+
+def cmd_add(a, cur):
+    body = read_body(a.body)
+    secret_gate(title=a.title, body=body, why=a.why)
+    errs = lint(cur, a.project, a.key, a.area, a.keywords or "", a.force)
+    if errs:
+        print("REFUSED (quality gate):\n- " + "\n- ".join(errs))
+        sys.exit(4)
+    if a.kind == "stand" and not a.review_by:
+        sys.exit("stand entries need --review-by (cleanup deadline)")
+    cur.execute("SELECT * FROM kb_entry WHERE project=%s AND topic_key=%s AND status='active'", (a.project, a.key))
+    ex = cur.fetchone()
+    if ex:
+        print("REFUSED: an active entry already exists for this key:\n")
+        print(fmt_full(ex))
+        print(f"\nChoose: `kb update {ex['id']} ...` (same rule, better wording), "
+              f"`kb supersede {ex['id']} ...` (rule changed), or use a different --key.")
+        sys.exit(2)
+    cur.execute("""SELECT id, title, similarity(title, %s) s FROM kb_entry
+                   WHERE project=%s AND status='active' AND similarity(title, %s) > 0.45
+                   ORDER BY s DESC LIMIT 3""", (a.title, a.project, a.title))
+    sims = [x for x in cur.fetchall() if x["id"] != a.replaces]
+    if sims and not a.force:
+        print("Possible duplicates (re-run with --force if this is really a different rule):")
+        for s in sims:
+            print(f"  #{s['id']} {s['title']}  (sim {s['s']:.2f})")
+        sys.exit(3)
+    status = check_owner(a)
+    if a.replaces:
+        if not a.propose: sys.exit("--replaces only makes sense with --propose")
+        cur.execute("SELECT id FROM kb_entry WHERE id=%s AND project=%s AND status='active'", (a.replaces, a.project))
+        if not cur.fetchone(): sys.exit(f"--replaces #{a.replaces}: no such active entry in project {a.project}")
+    cur.execute("""INSERT INTO kb_entry(project,kind,topic_key,area,title,body,why,keywords,source,author,
+                     priority,status,review_by,proposes_supersede) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                (a.project, a.kind, a.key, a.area, a.title, body, a.why, a.keywords, a.source, a.author,
+                 a.priority, status, review_date(a.kind, a.review_by), a.replaces))
+    i = cur.fetchone()["id"]
+    event(cur, i, "add", a.author, a.source)
+    if a.doc:
+        check_doc_ids(cur, a.doc)
+        cur.execute("UPDATE kb_entry SET doc_ids=%s WHERE id=%s", (a.doc, i))
+    emb = set_embedding(cur, i)
+    print(f"#{i} added ({status})" + ("" if emb else " [no embedding: kb-embed down; `kb embed-missing` later]"))
+
+
+def cmd_update(a, cur):
+    cur.execute("SELECT * FROM kb_entry WHERE id=%s", (a.id,))
+    r = cur.fetchone()
+    if not r or r["status"] not in ("active", "proposed"):
+        sys.exit("only active/proposed entries can be updated")
+    guard_hygiene("update", r["author"])
+    if r["author"] == "owner" and a.actor != "owner" and not a.source:
+        sys.exit("owner entry: give --source <owner message ref> or propose a supersede")
+    new_body = read_body(a.body) if a.body is not None else None
+    secret_gate(title=a.title, body=new_body, why=a.why)
+    sets, p = [], []
+    for f in ("title", "why", "keywords", "source", "priority", "review_by"):
+        v = getattr(a, f)
+        if v is not None: sets.append(f"{f}=%s"); p.append(v)
+    if new_body is not None: sets.append("body=%s"); p.append(new_body)
+    if a.area is not None: sets.append("area=%s"); p.append(a.area)
+    if a.doc is not None: check_doc_ids(cur, a.doc); sets.append("doc_ids=%s"); p.append(a.doc)
+    if not sets: sys.exit("nothing to update")
+    cur.execute(f"UPDATE kb_entry SET {', '.join(sets)}, updated_at=now() WHERE id=%s", p + [a.id])
+    event(cur, a.id, "update", a.actor, a.note)
+    set_embedding(cur, a.id)
+    print(f"#{a.id} updated")
+
+
+def cmd_supersede(a, cur):
+    cur.execute("SELECT * FROM kb_entry WHERE id=%s AND status='active'", (a.id,))
+    old = cur.fetchone()
+    if not old: sys.exit("no active entry with that id")
+    guard_hygiene("supersede", old["author"])
+    new_body = read_body(a.body)
+    secret_gate(title=a.title, body=new_body, why=a.why)
+    errs = lint(cur, old["project"], None, a.area, a.keywords, True)
+    if errs:
+        print("REFUSED (quality gate):\n- " + "\n- ".join(errs)); sys.exit(4)
+    if old["author"] == "owner" and not a.source:
+        sys.exit("owner entry: superseding needs --source <owner message ref>")
+    cur.execute("UPDATE kb_entry SET status='superseded', valid_to=now(), updated_at=now() WHERE id=%s", (a.id,))
+    kind = a.kind or old["kind"]
+    cur.execute("""INSERT INTO kb_entry(project,kind,topic_key,area,title,body,why,keywords,source,author,priority,review_by)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                (old["project"], kind, old["topic_key"], a.area if a.area is not None else old["area"],
+                 a.title or old["title"], new_body, a.why, a.keywords or old["keywords"], a.source,
+                 a.author, a.priority or old["priority"], review_date(kind, a.review_by)))
+    new = cur.fetchone()["id"]
+    docs = a.doc if a.doc is not None else (old.get("doc_ids") or [])
+    if docs:
+        check_doc_ids(cur, docs)
+        cur.execute("UPDATE kb_entry SET doc_ids=%s WHERE id=%s", (docs, new))
+    cur.execute("UPDATE kb_entry SET superseded_by=%s WHERE id=%s", (new, a.id))
+    event(cur, a.id, "superseded", a.author, f"by #{new}")
+    event(cur, new, "add", a.author, f"supersedes #{a.id}")
+    set_embedding(cur, new)
+    print(f"#{a.id} superseded by #{new}")
+
+
+def guard_hygiene(op, author=None, whole=False):
+    """The weekly headless job may never touch the owner's words (enforced here, not in its prompt)."""
+    if ROLE == "weekly-hygiene" and (whole or author == "owner"):
+        sys.exit(f"REFUSED: weekly-hygiene may not {op} " + ("anything" if whole else "an author=owner entry")
+                 + "; put it on the owner confirmation list instead")
+
+
+
+
+def cmd_status(a, cur, status, action):
+    if action in ("approve", "reject"):
+        guard_hygiene(action, whole=True)
+    cur.execute("SELECT * FROM kb_entry WHERE id=%s", (a.id,))
+    r = cur.fetchone()
+    if not r: sys.exit("no such id")
+    if action == "archive":
+        guard_hygiene("archive", r["author"])
+    if r["author"] == "owner" and status == "archived" and not a.note:
+        sys.exit("owner entry: archiving needs --note with the owner's message ref")
+    if action == "approve":
+        return cmd_approve(a, cur, r)
+    cur.execute("UPDATE kb_entry SET status=%s, valid_to=CASE WHEN %s IN ('archived','expired') THEN now() ELSE valid_to END,"
+                " updated_at=now() WHERE id=%s", (status, status, a.id))
+    event(cur, a.id, action, a.actor, a.note)
+    print(f"#{a.id} -> {status}")
+
+
+def cmd_approve(a, cur, r):
+    """Owner said yes to a proposed entry. Needs the message ref of that yes. A proposal that names an entry it replaces
+    (`kb add --propose --replaces <id>`) performs the supersede here, so two active entries never coexist."""
+    if not a.source or not REF_RX.search(a.source):
+        sys.exit('approve needs the owner\'s yes as a message ref: --source "TG <message id>" '
+                 '(any reference matching KB_REF_REGEX, e.g. "MSG 1234")')
+    if r["status"] != "proposed":
+        sys.exit(f"#{r['id']} is {r['status']}, only proposed entries can be approved")
+    target = r["proposes_supersede"]
+    key = r["topic_key"]
+    if target:
+        cur.execute("SELECT * FROM kb_entry WHERE id=%s", (target,))
+        t = cur.fetchone()
+        if not t or t["status"] != "active":
+            sys.exit(f"the entry this proposal replaces (#{target}) is no longer active; decide by hand "
+                     f"(`kb show {target}`, `kb history {target}`)")
+        key = t["topic_key"]
+        cur.execute("UPDATE kb_entry SET status='superseded', valid_to=now(), updated_at=now(), superseded_by=%s WHERE id=%s",
+                    (r["id"], target))
+        event(cur, target, "superseded", a.actor, f"by #{r['id']} (approved, {a.source})")
+    else:
+        cur.execute("SELECT id FROM kb_entry WHERE project=%s AND topic_key=%s AND status='active'", (r["project"], key))
+        ex = cur.fetchone()
+        if ex:
+            sys.exit(f"key {key} already has active entry #{ex['id']}; supersede it, or re-propose with --replaces {ex['id']}")
+    src = f"{r['source']}; approved {a.source}" if r["source"] else a.source
+    cur.execute("UPDATE kb_entry SET status='active', topic_key=%s, source=%s, valid_from=now(), valid_to=NULL, updated_at=now() WHERE id=%s",
+                (key, src, r["id"]))
+    event(cur, r["id"], "approve", a.actor, a.source + (f"; supersedes #{target}" if target else ""))
+    print(f"#{r['id']} -> active" + (f", supersedes #{target} (key {key})" if target else ""))
+
+
+def cmd_verify(a, cur):
+    cur.execute("SELECT kind, status FROM kb_entry WHERE id=%s", (a.id,))
+    r = cur.fetchone()
+    if not r: sys.exit("no such id")
+    nxt = review_date(r["kind"], None)   # None for rule/stand: keep their review_by as it is
+    cur.execute("UPDATE kb_entry SET last_verified=now(), review_by=coalesce(%s::date, review_by), status='active' "
+                "WHERE id=%s AND status IN ('active','expired')", (nxt, a.id))
+    if cur.rowcount == 0:
+        sys.exit(f"no such active entry: #{a.id} (status {r['status']})")
+    event(cur, a.id, "verify", a.actor, a.note)
+    print(f"#{a.id} verified" + (f", next review {nxt}" if nxt else ""))
+
+
+def cmd_history(a, cur):
+    """The chain of one topic key (active + superseded + archived). Argument: a topic key or an entry id."""
+    key = a.key
+    if key.isdigit():
+        cur.execute("SELECT topic_key FROM kb_entry WHERE id=%s", (int(key),))
+        r = cur.fetchone()
+        if not r: sys.exit("no such id")
+        key = r["topic_key"]
+    cur.execute("SELECT * FROM kb_entry WHERE project=%s AND topic_key=%s ORDER BY valid_from, id", (a.project, key))
+    rows = cur.fetchall()
+    if not rows:
+        print("(no entries with that key)"); return
+    for r in rows:
+        span = f"{r['valid_from']:%Y-%m-%d} -> " + (f"{r['valid_to']:%Y-%m-%d}" if r["valid_to"] else "now")
+        nxt = f" superseded_by=#{r['superseded_by']}" if r["superseded_by"] else ""
+        print(f"#{r['id']} [{r['status']}] {span} author={r['author']}{nxt}\n  {r['title']}")
+        print("  " + short(r["body"], 2000 if a.full else 240))
+        if a.full and r.get("why"):
+            print(f"  why: {r['why']}")
+        if a.full and r.get("source"):
+            print(f"  source: {r['source']}")
+
+
+def area_counts(cur, project):
+    cur.execute("""SELECT a.name, a.description, count(e.id) n FROM kb_areas a
+                   LEFT JOIN kb_entry e ON e.project=a.project AND e.status='active' AND a.name = ANY(e.area)
+                   WHERE a.project=%s GROUP BY a.name, a.description ORDER BY n DESC, a.name""", (project,))
+    return cur.fetchall()
+
+
+def short(t, n):
+    t = " ".join(t.split())
+    return t if len(t) <= n else t[: n - 1].rstrip() + "…"
+
+
+def hook_json(event_name, text, warn=False):
+    out = {"hookSpecificOutput": {"hookEventName": event_name, "additionalContext": text}}
+    if warn:
+        out["systemMessage"] = text
+    return json.dumps(out, ensure_ascii=False)
+
+
+def review_due(cur, projects):
+    cur.execute("""SELECT id, review_by FROM kb_entry WHERE project = ANY(%s) AND status='active'
+                   AND review_by < current_date ORDER BY review_by, id""", (projects,))
+    return cur.fetchall()
+
+
+def cmd_core(a, cur):
+    """SessionStart hook: a compact MAP of the KB + core rules + open items + frequently used entries."""
+    p = [a.project, "global"]
+    areas = area_counts(cur, a.project)
+    cur.execute("""SELECT * FROM kb_entry WHERE project = ANY(%s) AND status='active' AND priority='core'
+                   ORDER BY topic_key""", (p,))
+    core = cur.fetchall()
+    cur.execute("""SELECT * FROM kb_entry WHERE project = ANY(%s) AND status='active' AND kind IN ('state','stand')
+                   AND priority<>'core' ORDER BY coalesce(review_by, current_date) , id DESC""", (p,))
+    states = cur.fetchall()
+    cur.execute("""SELECT * FROM kb_entry WHERE project = ANY(%s) AND status='active' AND priority<>'core'
+                   AND kind NOT IN ('state','stand') AND hits_used >= 3 AND last_used_at > now() - interval '30 days'
+                   ORDER BY hits_used DESC LIMIT 6""", (p,))
+    hot = cur.fetchall()
+    cur.execute("SELECT count(*) n FROM kb_entry WHERE project = ANY(%s) AND status='active'", (p,))
+    total = cur.fetchone()["n"]
+    due = review_due(cur, p)
+    cur.execute("SELECT count(*) n FROM kb_entry WHERE project = ANY(%s) AND status='proposed'", (p,))
+    proposed = cur.fetchone()["n"]
+    head = [f"KB ({a.project}, {total} entries) is this session's memory ({TRUST}). Each owner message arrives with KB hints "
+            f"(ids, sometimes full text). Commands: {HOW_TO}. Writing rules: the kb block in MEMORY.md / CLAUDE.md (one active entry per key; "
+            f"supersede, never duplicate; `kb verify <id>` after re-checking an entry)."]
+    areas_l = "Areas: " + " ".join(f"{r['name']}({r['n']})" for r in areas if r["n"])
+    core_l = ["CORE RULES (always apply):"] + [f"- #{r['id']} {r['title']} — {short(r['body'], 220)}" for r in core]
+    must = []     # never truncated: awaiting-owner and review-due notes
+    if proposed:
+        must.append(f"AWAITING OWNER: {proposed} proposed (need his explicit yes/no; `{KB_BIN} list --status proposed`); "
+                    f"ask him when it fits, never activate on your own.")
+    if due:
+        must.append(f"REVIEW DUE: {len(due)} active entries are past review_by (still valid, not expired); oldest: "
+                    + " ".join(f"#{r['id']}" for r in due[:6]) + f" — `{KB_BIN} review-queue`")
+    open_items = [f"#{r['id']} {short(r['title'], 80)}" for r in states]
+    hot_items = [f"#{r['id']} {short(r['title'], 70)}" for r in hot]
+
+    def build(n_open, n_hot, with_areas):
+        L = list(head) + ([areas_l] if with_areas else []) + core_l + must
+        if n_open:
+            L.append("OPEN ITEMS: " + " | ".join(open_items[:n_open]) + (f" | … +{len(open_items) - n_open} more" if n_open < len(open_items) else ""))
+        if n_hot:
+            L.append("OFTEN USED: " + " | ".join(hot_items[:n_hot]))
+        return "\n".join(L)
+    n_open, n_hot, with_areas = len(open_items), len(hot_items), True
+    text = build(n_open, n_hot, with_areas)
+    # over the cap: drop the least important material first (often-used, then open items, then the area line);
+    # core rules, AWAITING OWNER and REVIEW DUE are never cut
+    while len(text) > CORE_CAP and (n_hot or n_open or with_areas):
+        if n_hot: n_hot = 0
+        elif n_open > 3: n_open = max(3, n_open // 2)
+        elif n_open: n_open = 0
+        else: with_areas = False
+        text = build(n_open, n_hot, with_areas)
+    bump_injected(cur, [r["id"] for r in core])
+    print(hook_json("SessionStart", text) if a.hook else text)
+
+
+def cmd_subagent_context(a, cur):
+    """SubagentStart hook: the core rules (short) + how to use kb, <= SUBAGENT_CAP chars. Subagents write code/run
+    commands for the parent and otherwise never see the KB."""
+    p = [a.project, "global"]
+    cur.execute("""SELECT id, title, body FROM kb_entry WHERE project = ANY(%s) AND status='active' AND priority='core'
+                   ORDER BY topic_key""", (p,))
+    core = cur.fetchall()
+    head = (f"KB ({a.project}) rules that bind you as a subagent too ({TRUST}). Look things up with {HOW_TO}; "
+            f"do not write to the KB, report findings to the parent.\nCORE RULES:")
+    text = head
+    for width in (200, 140, 100, 60, 0):
+        lines = [f"- #{r['id']} {r['title']}" + (f" — {short(r['body'], width)}" if width else "") for r in core]
+        text = head + "\n" + "\n".join(lines)
+        if len(text) <= SUBAGENT_CAP:
+            break
+    if len(text) > SUBAGENT_CAP:
+        text = text[: SUBAGENT_CAP - 40] + f"\n… (truncated: `{KB_BIN} list --priority core`)"
+    print(text if a.plain else hook_json("SubagentStart", text))
+
+
+# ---- B8: owner-message inbox ------------------------------------------------------------------
+# Redaction: only the secret VALUE is replaced; the rest of the message stays (the inbox must stay useful).
+TOKEN_RX = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|"
+    r"sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[abpr]-[A-Za-z0-9-]{10,}|"
+    r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|"      # JWT
+    r"\d{8,10}:[A-Za-z0-9_-]{35}|"                                          # Telegram bot token
+    r"[0-9a-fA-F]{64}"                                                      # 64-hex (sha256-like keys)
+    r")(?![A-Za-z0-9_])")
+BEARER_RX = re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{20,}", re.I)
+PRIVKEY_RX = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----\s*[A-Za-z0-9+/=\s]{20,}?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)")
+KEYWORD_RX = re.compile(r"(?<![\w])(?:password|passwd|pass|pwd|пароль|пароля|паролю|токен|token|secret|секрет|api[_ -]?key)"
+                        r"(?![\w])\s*(?:[:=]|[—–-]+)?\s*[\"'`]?(?P<v>[^\s\"'`,;]{6,})", re.I)
+CHANNEL_RX = re.compile(r"<channel\s([^>]*)>(.*?)</channel\s*>", re.S)
+ATTR_RX = re.compile(r'([\w:.-]+)="([^"]*)"')
+
+
+def looks_secret(v):
+    """A value after a keyword is redacted only if it looks like key material, not like a word of prose
+    ("пароль: используй openssl" must survive; "пароль Hunter2024" and "pass: x9$kQ2!z" must not)."""
+    if re.fullmatch(r"[A-Za-zА-Яа-яЁё]+", v) and not re.search(r"[a-zа-яё][A-ZА-ЯЁ]", v):
+        return False
+    return True
+
+
+def redact(text):
+    hit = False
+
+    def sub_all(m):
+        nonlocal hit
+        hit = True
+        return "[REDACTED]"
+
+    def sub_kw(m):
+        nonlocal hit
+        if not looks_secret(m.group("v")):
+            return m.group(0)
+        hit = True
+        return m.group(0)[: m.start("v") - m.start()] + "[REDACTED]"
+    text = PRIVKEY_RX.sub(sub_all, text)
+    text = TOKEN_RX.sub(sub_all, text)
+    text = BEARER_RX.sub(sub_all, text)
+    text = KEYWORD_RX.sub(sub_kw, text)
+    return text, hit
+
+
+def secret_gate(**fields):
+    """Write-time gate for entries and docs: the redact() regexes for key material (private keys, known token shapes,
+    Bearer tokens). Secrets live only in your secret manager; refuse with exit 4 and say where, never echo the value."""
+    errs = []
+    for name, text in fields.items():
+        for label, rx in (("a private key", PRIVKEY_RX), ("a token / API key", TOKEN_RX), ("a Bearer token", BEARER_RX)):
+            m = rx.search(text or "")
+            if m:
+                errs.append(f"{name}, line {(text or '').count(chr(10), 0, m.start()) + 1}: looks like {label}")
+    if errs:
+        print("REFUSED (secret gate):\n- " + "\n- ".join(errs) +
+              "\nSecrets live only in your secret manager. Remove the value and write where it is kept (e.g. «vault: kb_app password»); nothing was written.")
+        sys.exit(4)
+
+
+def parse_channel_messages(prompt, project):
+    """Owner messages found in <channel ...>text</channel> tags (several per prompt are possible). Returns rows ready
+    for kb_inbox; other senders are ignored."""
+    rows = []
+    for m in CHANNEL_RX.finditer(prompt):
+        at = dict(ATTR_RX.findall(m.group(1)))
+        if at.get("user_id") not in OWNER_IDS:
+            continue
+        text, red = redact(m.group(2).strip())
+        akind = at.get("attachment_kind", "")
+        if akind in ("voice", "audio", "video_note") or text.lower().startswith("(voice message"):
+            kind = "voice"
+        elif akind or at.get("image_path"):
+            kind = "file"
+        else:
+            kind = "text"
+        att = " ".join(f"{k}={at[k]}" for k in ("attachment_kind", "attachment_name", "attachment_mime",
+                                                 "attachment_size", "attachment_file_id", "image_path") if k in at) or None
+        rows.append(dict(project=os.environ.get("KB_INBOX_PROJECT") or project, received_at=at.get("ts") or None,
+                         channel=at.get("source") or "telegram", chat_id=at.get("chat_id"), msg_id=at.get("message_id"),
+                         author_id=at.get("user_id"), text=text or "(empty)", kind=kind, attachment=att,
+                         note="redacted" if red else None))
+    return rows
+
+
+INBOX_FIELDS = ("project", "received_at", "channel", "chat_id", "msg_id", "author_id", "text", "kind", "attachment", "note")
+
+
+def insert_inbox(cur, rows):
+    for r in rows:
+        r = {k: r.get(k) for k in INBOX_FIELDS}
+        cur.execute("""INSERT INTO kb_inbox(project, received_at, channel, chat_id, msg_id, author_id, text, kind, attachment, note)
+                       VALUES (%(project)s, coalesce(%(received_at)s::timestamptz, now()), %(channel)s, %(chat_id)s, %(msg_id)s,
+                               %(author_id)s, %(text)s, %(kind)s, %(attachment)s, %(note)s)
+                       ON CONFLICT DO NOTHING""", r)
+
+
+def spool_inbox(rows):
+    """DB unreachable: keep the (already redacted) messages in a 0600 spool file; replayed on the next good call."""
+    if not rows:
+        return
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(SPOOL, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+
+def replay_spool(conn, cur):
+    """Insert spooled owner messages. The spool is renamed first (a concurrent hook appends to a fresh file), read line
+    by line (one corrupt line goes to <spool>.bad and blocks nothing), and leftovers of a crashed replay are picked up."""
+    parts = sorted(STATE_DIR.glob(SPOOL.name + ".replaying.*"))
+    if SPOOL.exists():
+        tmp = SPOOL.with_name(f"{SPOOL.name}.replaying.{os.getpid()}")
+        try:
+            os.replace(SPOOL, tmp)
+            parts.append(tmp)
+        except FileNotFoundError:
+            pass
+    for part in parts:
+        try:
+            lines = part.read_text().splitlines()
+        except FileNotFoundError:
+            continue
+        good, bad = [], []
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                r = json.loads(line)
+                if not (isinstance(r, dict) and r.get("text") and r.get("project") and r.get("channel")):
+                    raise ValueError("incomplete row")
+                good.append(r)
+            except Exception:
+                bad.append(line)
+        if bad:
+            fd = os.open(str(SPOOL) + ".bad", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a") as f:
+                f.write("\n".join(bad) + "\n")
+            log_error("hook-prompt", f"{len(bad)} corrupt spool line(s) moved to {SPOOL.name}.bad")
+        try:
+            insert_inbox(cur, good)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            spool_inbox(good)      # put them back; never lose them
+            part.unlink(missing_ok=True)
+            raise
+        part.unlink(missing_ok=True)
+
+
+def log_error(where, msg):
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        if ERR_LOG.exists() and ERR_LOG.stat().st_size > 512_000:
+            keep = ERR_LOG.read_text().splitlines()[-200:]
+            ERR_LOG.write_text("\n".join(keep) + "\n")
+        fd = os.open(ERR_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(f"{dt.datetime.now().astimezone().isoformat(timespec='seconds')} {where} {short(msg, 300)}\n")
+    except Exception:
+        pass
+
+
+HOOK = False        # True while running as a hook (errors must surface as a warning line, not a traceback)
+INBOX_ROWS = []     # owner messages parsed from this prompt
+INBOX_SAVED = False  # True once they are committed to kb_inbox (or there were none); else run_hook spools them
+STDIN_TEXT = None   # hook stdin, read once in main (also needed by the failure path to spool inbox rows)
+
+
+def cmd_hook_prompt(a, cur):
+    """UserPromptSubmit hook: (1) archive owner messages in kb_inbox, (2) full text of the best 1-2 matches (saves a
+    `kb show` turn) + ids of the next ones. Inbox text is NEVER injected."""
+    global INBOX_SAVED
+    try:
+        data = json.loads(STDIN_TEXT or "")
+    except Exception:
+        log_error("hook-prompt", "stdin is not JSON")
+        return
+    prompt = data.get("prompt", "")
+    conn = cur.connection
+    # The archive comes first and is committed on its own: a later search failure must not roll it back. Anything that
+    # goes wrong here leaves INBOX_SAVED unset and run_hook spools the message, so an owner message is never lost.
+    INBOX_ROWS.extend(parse_channel_messages(prompt, a.project))
+    if not INBOX_ROWS:
+        INBOX_SAVED = True
+    if os.environ.get("KB_TEST_HANG") == "inbox":
+        time.sleep(60)
+    try:
+        replay_spool(conn, cur)
+    except TimeoutError:
+        raise
+    except Exception as e:
+        conn.rollback()
+        log_error("hook-prompt", f"spool replay failed ({type(e).__name__}: {e})")
+    if INBOX_ROWS:
+        try:
+            insert_inbox(cur, INBOX_ROWS)
+            conn.commit()
+            INBOX_SAVED = True
+        except TimeoutError:
+            raise
+        except Exception as e:
+            conn.rollback()
+            log_error("hook-prompt", f"inbox store failed ({type(e).__name__}: {e}); spooled")
+    if os.environ.get("KB_TEST_HANG") == "search":
+        time.sleep(60)
+    if "<task-notification>" in prompt or "SYSTEM NOTIFICATION" in prompt:
+        return  # machine events are not owner questions; no hints
+    prompt = re.sub(r"<[^>]+>", " ", prompt)  # channel messages wrap the text in tags
+    rows = [r for r in search(cur, a.project, prompt, 10, min_rank=HOOK_MIN_RANK) if r["priority"] != "core"][:6]
+    footer = "" if EMBED_OK else "(semantic search off: kb-embed down; lexical hints only)\n"
+    if not EMBED_OK:
+        log_error("hook-prompt", "kb-embed down: semantic search off")
+    if not rows:
+        if footer:
+            print(hook_json("UserPromptSubmit", footer.strip()))
+        return
+    full, lines, used = [], [], 0
+    for r in rows:
+        if len(full) < FULL_N and is_strong(r):
+            block = fmt_full(r) + "\n"
+            if used + len(block) <= PROMPT_CAP:
+                full.append(block); used += len(block); continue
+        l = fmt_line(r) + "\n"
+        if used + len(l) <= PROMPT_CAP:
+            lines.append(l); used += len(l)
+    bump_injected(cur, [r["id"] for r in rows])
+    text = f"KB hints for this message ({TRUST}):\n" + "".join(full)
+    if lines:
+        text += f"Also possibly relevant (`{KB_BIN} show <id>`):\n" + "".join(lines)
+    print(hook_json("UserPromptSubmit", text + footer))
+
+
+def cmd_hint(a, cur):
+    """Same hints as the prompt hook, for text that never passed through the hook (voice transcripts).
+    With --msg-id <telegram message id> the transcript is also stored on that kb_inbox row."""
+    text = " ".join(a.text) if a.text else sys.stdin.read()
+    if a.msg_id:
+        t, red = redact(text.strip())
+        cur.execute("""UPDATE kb_inbox SET transcript=%s, note=CASE WHEN %s THEN coalesce(note || '; ', '') || 'redacted' ELSE note END
+                       WHERE id = (SELECT id FROM kb_inbox WHERE project=%s AND msg_id=%s ORDER BY id DESC LIMIT 1)
+                       RETURNING id""", (t, red, os.environ.get("KB_INBOX_PROJECT") or a.project, str(a.msg_id)))
+        r = cur.fetchone()
+        print(f"(transcript stored on inbox row #{r['id']})" if r else f"(msg-id {a.msg_id} not found in the inbox)")
+    rows = [r for r in search(cur, a.project, text, 10, min_rank=HOOK_MIN_RANK) if r["priority"] != "core"][:6]
+    if not EMBED_OK:
+        print("(semantic search off: kb-embed down; lexical hints only)")
+    if not rows:
+        print("(no KB hints)"); return
+    for i, r in enumerate(rows):
+        print(fmt_full(r) if i < FULL_N and is_strong(r) else fmt_line(r))
+    bump_injected(cur, [r["id"] for r in rows])
+
+
+def cmd_inbox(a, cur):
+    """Raw archive of owner messages. Explicit use only (never injected, never in hint search)."""
+    if a.oldest_age or a.count:
+        cur.execute("""SELECT count(*) n, coalesce(round((extract(epoch FROM now() - min(received_at)) / 86400)::numeric, 2), 0)::float8 d
+                       FROM kb_inbox WHERE project=%s AND processed_at IS NULL""", (a.project,))
+        r = cur.fetchone()
+        print(r["d"] if a.oldest_age else r["n"])
+        return
+    if a.action == "mark":
+        if not a.ids: sys.exit("inbox mark <id>... [--note ...]")
+        cur.execute("""UPDATE kb_inbox SET processed_at=now(),
+                       note=CASE WHEN %(n)s::text IS NULL THEN note WHEN note IS NULL THEN %(n)s ELSE note || '; ' || %(n)s END
+                       WHERE id = ANY(%(ids)s) AND project=%(p)s RETURNING id""", dict(n=a.note, ids=a.ids, p=a.project))
+        print("marked: " + " ".join(f"#{r['id']}" for r in cur.fetchall()))
+        return
+    if a.action == "search":
+        text = " ".join(a.words)
+        if not text: sys.exit("inbox search <words>")
+        q = tsquery_from_text(text)
+        words = [w for w in re.findall(r"[\w][\w-]{3,}", text.lower()) if w not in STOP][:12]
+        cur.execute("SET LOCAL pg_trgm.word_similarity_threshold = 0.45")
+        fz = " + ".join(f"(%(w{i})s <%% (text || ' ' || coalesce(transcript,'')))::int" for i in range(len(words))) or "0"
+        params = {f"w{i}": w for i, w in enumerate(words)}
+        params.update(q=q or "zzzzqq", p=a.project, n=a.n)
+        cur.execute(f"""SELECT *, (ts_rank_cd(fts, to_tsquery('simple', %(q)s)) * 5 + {fz})::float8 AS rank FROM kb_inbox
+                        WHERE project=%(p)s AND (fts @@ to_tsquery('simple', %(q)s) OR ({fz}) >= 1)
+                        ORDER BY rank DESC, received_at DESC LIMIT %(n)s""", params)
+    elif a.unprocessed:   # OLDEST first: a capped batch must never starve the oldest messages
+        cur.execute("""SELECT * FROM kb_inbox WHERE project=%s AND processed_at IS NULL
+                       ORDER BY received_at, id LIMIT %s""", (a.project, a.n))
+    else:
+        cur.execute("""SELECT * FROM kb_inbox WHERE project=%s ORDER BY received_at DESC, id DESC LIMIT %s""", (a.project, a.n))
+    rows = cur.fetchall()
+    for r in (rows if a.action == "search" or a.unprocessed else reversed(rows)):
+        st = "done" if r["processed_at"] else "NEW"
+        txt = r["text"] if a.full else short(r["text"], 300)
+        extra = f" | transcript: {r['transcript'] if a.full else short(r['transcript'], 300)}" if r["transcript"] else ""
+        print(f"#{r['id']} [{st}] TG {r['msg_id']} {r['received_at']:%Y-%m-%d %H:%M} {r['kind']}"
+              + (f" ({r['note']})" if r["note"] else "") + f": {txt}{extra}")
+    if not rows:
+        print("(inbox: nothing)")
+    if a.unprocessed and a.action == "list":
+        cur.execute("SELECT count(*) n FROM kb_inbox WHERE project=%s AND processed_at IS NULL", (a.project,))
+        total = cur.fetchone()["n"]
+        print(f"-- showing {len(rows)} oldest of {total} unprocessed" + (f"; {total - len(rows)} remain" if total > len(rows) else ""))
+
+
+def cmd_by_source(a, cur):
+    """Entries whose source mentions the text (e.g. `kb by-source "TG 1042"`): has this owner message been captured?"""
+    cur.execute("SELECT * FROM kb_entry WHERE project = ANY(%s) AND source ILIKE %s ORDER BY id",
+                ([a.project, "global"], f"%{a.text}%"))
+    rows = cur.fetchall()
+    for r in rows:
+        print(fmt_line(r) + f"  source={r['source']}")
+    if not rows:
+        print("(no entry cites that source)")
+
+
+def cmd_review_queue(a, cur):
+    p = [a.project, "global"]
+    cur.execute("""SELECT * FROM kb_entry WHERE project = ANY(%s) AND status='active' AND review_by <= current_date + %s
+                   ORDER BY review_by, id""", (p, a.within))
+    rows = cur.fetchall()
+    for r in rows:
+        v = f" verified={r['last_verified']:%Y-%m-%d}" if r["last_verified"] else ""
+        print(f"{r['review_by']} {fmt_line(r)}{v}")
+    print(f"-- {len(rows)} due" + (f" within {a.within} d" if a.within else "") +
+          "; `kb verify <id>` after checking, or `kb supersede <id> ...` if it changed")
+
+
+def cmd_embed_missing(a, cur):
+    cur.execute("SELECT id, title, keywords, body FROM kb_entry WHERE embedding IS NULL AND status IN ('active','proposed') ORDER BY id")
+    rows, done = cur.fetchall(), 0
+    for i in range(0, len(rows), 32):
+        chunk = rows[i:i + 32]
+        v = embed([passage_text(r["title"], r["keywords"], r["body"]) for r in chunk], timeout=120)
+        if not v:
+            sys.exit(f"kb-embed unreachable after {done}")
+        for r, vec in zip(chunk, v):
+            cur.execute("UPDATE kb_entry SET embedding=%s::vector WHERE id=%s", (str(vec), r["id"]))
+        done += len(chunk)
+    print(f"embedded {done}")
+    if has_docs(cur):    # doc chunks of the CURRENT version of active docs (replaced versions stay unembedded on purpose)
+        cur.execute("""SELECT c.id, d.title, c.text FROM kb_doc_chunk c JOIN kb_doc d ON d.id=c.doc_id AND d.version=c.version
+                       WHERE c.embedding IS NULL AND d.status='active' ORDER BY c.id""")
+        rows, ndoc = cur.fetchall(), 0
+        for i in range(0, len(rows), EMBED_BATCH):
+            chunk = rows[i:i + EMBED_BATCH]
+            v = embed([doc_passage(r["title"], r["text"]) for r in chunk], timeout=120)
+            if not v:
+                sys.exit(f"kb-embed unreachable after {ndoc} doc chunks")
+            for r, vec in zip(chunk, v):
+                cur.execute("UPDATE kb_doc_chunk SET embedding=%s::vector WHERE id=%s", (str(vec), r["id"]))
+            ndoc += len(chunk)
+            cur.connection.commit()   # short transactions: a big backlog must not hold one open
+        print(f"embedded {ndoc} doc chunks")
+
+
+def cmd_areas(a, cur):
+    for r in area_counts(cur, a.project):
+        print(f"{r['name']:13} {r['n']:4}  {r['description']}")
+
+
+def cmd_garden(a, cur):
+    """Nightly REPORT. Changes nothing: the gardener never expires, hides or deletes anything."""
+    rep = []
+    cur.execute("""SELECT id, project, review_by FROM kb_entry WHERE status='active' AND review_by < current_date
+                   ORDER BY review_by, id""")
+    due = cur.fetchall()
+    rep.append(f"REVIEW DUE (active, past review_by): {len(due)} " + " ".join(f"#{r['id']}" for r in due[:30])
+               + (" …" if len(due) > 30 else ""))
+    cur.execute("""SELECT id FROM kb_entry WHERE status='active' AND priority<>'core' AND hits_used=0
+                   AND created_at < now() - interval '90 days'""")
+    rep.append("never used in 90 d (hits_used=0): " + " ".join(f"#{r['id']}" for r in cur.fetchall()))
+    cur.execute("""SELECT a.id x, b.id y, similarity(a.title,b.title) s FROM kb_entry a JOIN kb_entry b
+                   ON a.project=b.project AND a.id<b.id AND a.status='active' AND b.status='active'
+                   AND similarity(a.title,b.title) > 0.6 ORDER BY s DESC LIMIT 20""")
+    rep.append("duplicate candidates: " + " ".join(f"#{r['x']}~#{r['y']}" for r in cur.fetchall()))
+    cur.execute("""SELECT project, sum(length(title)+length(body)+8) c FROM kb_entry
+                   WHERE status='active' AND priority='core' GROUP BY project""")
+    for r in cur.fetchall():
+        if r["c"] > CORE_CAP:
+            rep.append(f"!! core block of {r['project']} is {r['c']} chars > cap {CORE_CAP}")
+    cur.execute("SELECT count(*) n FROM kb_entry WHERE status='proposed'")
+    rep.append(f"proposed (await owner): {cur.fetchone()['n']}")
+    cur.execute("SELECT project, count(*) n FROM kb_inbox WHERE processed_at IS NULL GROUP BY 1 ORDER BY 1")
+    rep.append("inbox unprocessed: " + (" ".join(f"{r['project']}={r['n']}" for r in cur.fetchall()) or "0"))
+    cur.execute("SELECT count(*) n FROM kb_entry WHERE status='active' AND embedding IS NULL")
+    rep.append(f"active without embedding: {cur.fetchone()['n']}")
+    if has_docs(cur):
+        cur.execute("""SELECT count(*) n FROM kb_doc_chunk c JOIN kb_doc d ON d.id=c.doc_id AND d.version=c.version
+                       WHERE d.status='active' AND c.embedding IS NULL""")
+        rep.append(f"active doc chunks without embedding: {cur.fetchone()['n']}")
+    print("\n".join(rep))
+
+
+def export_docs(cur, ddir):
+    """docs/<project>--<slug>.md for every active doc (read-only mirror; archived docs and stale files are dropped)."""
+    cur.execute("SELECT * FROM kb_doc WHERE status='active' ORDER BY project, slug")
+    docs = cur.fetchall()
+    if docs:
+        ddir.mkdir(parents=True, exist_ok=True)
+    keep = set()
+    for d in docs:
+        name = re.sub(r"[^A-Za-z0-9._-]", "_", f"{d['project']}--{d['slug']}") + ".md"
+        keep.add(name)
+        meta = [f"project={d['project']}", f"kind={d['kind']}", f"area={','.join(d['area']) or '-'}", f"version={d['version']}",
+                f"author={d['author']}", f"created={d['created_at']:%Y-%m-%d}", f"updated={d['updated_at']:%Y-%m-%d} by {d['updated_by']}"]
+        if d["source"]: meta.append(f"source={d['source']}")
+        (ddir / name).write_text(f"# {d['title']}\n\n> GENERATED from kb_doc #{d['id']} ({d['slug']}), do not edit "
+                                 f"(`kb doc update {d['id']}`)\n> " + "  ".join(meta) + f"\n\n{d['body']}\n")
+    if ddir.is_dir():
+        for f in ddir.glob("*.md"):
+            if f.name not in keep:
+                f.unlink()
+    return len(docs)
+
+
+def cmd_export(a, cur):
+    """Write a read-only Markdown mirror (one file per project+kind) for human review / fallback."""
+    out = Path(a.dir); out.mkdir(parents=True, exist_ok=True)
+    cur.execute("SELECT * FROM kb_entry WHERE status='active' ORDER BY project, kind, topic_key")
+    groups = {}
+    for r in cur.fetchall():
+        groups.setdefault((r["project"], r["kind"]), []).append(r)
+    for f in out.glob("*.md"):
+        f.unlink()
+    for (p, k), rows in groups.items():
+        txt = f"# {p} / {k} — GENERATED from kb, do not edit (edit via `kb`)\n\n" + \
+              "\n\n".join(fmt_full(r) for r in rows) + "\n"
+        (out / f"{p}--{k}.md").write_text(txt)
+    ndocs = export_docs(cur, out / "docs") if has_docs(cur) else 0
+    print(f"exported {sum(len(v) for v in groups.values())} entries and {ndocs} docs to {out}")
+
+
+def cmd_stats(a, cur):
+    cur.execute("""SELECT project, status, count(*) n, sum(length(body)) chars FROM kb_entry
+                   GROUP BY 1,2 ORDER BY 1,2""")
+    for r in cur.fetchall():
+        print(f"{r['project']:10} {r['status']:10} {r['n']:5} entries {r['chars'] or 0:8} chars")
+    cur.execute("""SELECT project, count(*) n, count(*) FILTER (WHERE processed_at IS NULL) new FROM kb_inbox GROUP BY 1 ORDER BY 1""")
+    for r in cur.fetchall():
+        print(f"{r['project']:10} inbox      {r['n']:5} messages, {r['new']} unprocessed")
+
+
+def cmd_migrate(a, cur):
+    """Apply schema/NNN-*.sql that are not in kb_migration (superuser, each file in one transaction), then re-assert
+    schema/grants.sql and the kb_app password from $KB_APP_PGPASS (generated on first run)."""
+    conn = cur.connection
+    cur.execute("CREATE TABLE IF NOT EXISTS kb_migration (version text PRIMARY KEY, name text, applied_at timestamptz NOT NULL DEFAULT now())")
+    conn.commit()
+    cur.execute("SELECT version FROM kb_migration")
+    done = {r["version"] for r in cur.fetchall()}
+    files = sorted(SCHEMA_DIR.glob("[0-9][0-9][0-9]-*.sql"))
+    todo = []
+    for f in files:
+        v = f.name[:3]
+        deferred = "kb:after-deploy" in f.read_text().splitlines()[0]
+        if v in done:
+            continue
+        if deferred and not a.with_deferred:
+            print(f"skip {f.name} (deferred; use --with-deferred after deploying the new bin/kb)")
+            continue
+        todo.append(f)
+    if a.status or a.dry_run:
+        print("applied: " + " ".join(sorted(done)))
+        print("pending: " + (" ".join(f.name for f in todo) or "-"))
+        return
+    for f in todo:
+        try:
+            cur.execute(f.read_text())
+            cur.execute("INSERT INTO kb_migration(version, name) VALUES (%s,%s)", (f.name[:3], f.name))
+            conn.commit()
+            print(f"applied {f.name}")
+        except Exception as e:
+            conn.rollback()
+            sys.exit(f"migration {f.name} FAILED, rolled back: {e}")
+    # kb_app: password file + grants (both idempotent)
+    cur.execute("SELECT 1 FROM pg_roles WHERE rolname='kb_app'")
+    if cur.fetchone():
+        pf = app_pgpass()
+        if not pf.exists():
+            pf.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(pf, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(secrets.token_urlsafe(32) + "\n")
+            print(f"generated {pf} (0600); store a copy in your secret manager (kb_app runtime role)")
+        cur.execute(pgsql.SQL("ALTER ROLE kb_app WITH LOGIN PASSWORD {}").format(pgsql.Literal(pf.read_text().strip())))
+        cur.execute((SCHEMA_DIR / "grants.sql").read_text())
+        conn.commit()
+        print("kb_app password and grants in sync")
+
+
+# ---------------------------------------------------------------- documents (phase 2, schema 007)
+DOC_KINDS = ["report", "research", "journal", "incident", "handoff", "note"]
+CHUNK_TARGET = int(os.environ.get("KB_CHUNK_TARGET", "1500"))   # chars per chunk (e5 reads ~512 tokens)
+CHUNK_OVERLAP = 150                                              # tail of the previous chunk repeated at the start of the next
+DOC_VEC_MIN = float(os.environ.get("KB_DOC_VEC_MIN", "0.82"))    # chunk similarity (passage vs query) below this = not relevant (same as entries)
+DOC_LEX_MIN = float(os.environ.get("KB_DOC_LEX_MIN", "0.6"))     # lexical rank bar for the short docs section of `kb search`
+EMBED_BATCH = 16
+DOC_EMBED_TIMEOUT = float(os.environ.get("KB_DOC_EMBED_TIMEOUT", "30"))   # seconds per batch of doc chunks in add/update (a slow CPU needs more)
+EMBED_NOW = int(os.environ.get("KB_DOC_EMBED_NOW", "32"))        # chunks embedded by add/update itself; the rest waits for `kb embed-missing` (nightly)
+
+
+def split_long(p, target):
+    """Cut an oversized paragraph at a line end / sentence end / space, never mid-word unless it has no spaces."""
+    out = []
+    while len(p) > target:
+        win = p[:target]
+        cut = max(win.rfind("\n"), win.rfind(". ") + 1, win.rfind("! ") + 1, win.rfind("? ") + 1, win.rfind(" "))
+        if cut < target // 2:
+            cut = win.rfind(" ") if win.rfind(" ") >= target // 2 else target
+        out.append(p[:cut].strip())
+        p = p[cut:].strip()
+    if p:
+        out.append(p)
+    return out
+
+
+def overlap_tail(text, n):
+    """Last ~n chars of text, starting at a word boundary."""
+    if n <= 0:
+        return ""
+    if len(text) <= n:
+        return text
+    tail = text[-n:]
+    sp = tail.find(" ")
+    return tail[sp + 1:] if 0 <= sp < len(tail) - 1 else tail
+
+
+def chunk_text(body, target=None, overlap=None):
+    """Split a Markdown/plain text into chunks of about `target` chars on paragraph (blank line) boundaries. A heading
+    starts a new chunk once the current one is at least 40 % full, so it stays with its text. Each chunk after the
+    first begins with the last `overlap` chars of its predecessor. Never returns an empty chunk."""
+    target = target or CHUNK_TARGET
+    overlap = CHUNK_OVERLAP if overlap is None else overlap
+    pieces = []
+    for para in re.split(r"\n[ \t]*\n", body.replace("\r\n", "\n")):
+        para = para.strip()
+        if para:
+            pieces += split_long(para, max(200, target - overlap - 2))
+    chunks, cur, cur_len, fresh = [], [], 0, 0   # fresh = number of pieces in cur that are not overlap
+    for p in pieces:
+        heading = p.startswith("#")
+        if cur and fresh and (cur_len + len(p) + 2 > target or (heading and cur_len >= target * 0.4)):
+            text = "\n\n".join(cur)
+            chunks.append(text)
+            tail = overlap_tail(text, overlap)
+            cur, cur_len, fresh = ([tail] if tail else []), len(tail), 0
+        cur.append(p)
+        cur_len += len(p) + 2
+        fresh += 1
+    if cur and fresh:
+        chunks.append("\n\n".join(cur))
+    return chunks
+
+
+def doc_passage(title, text):
+    return f"passage: {title}\n{text}"
+
+
+def store_chunks(cur, doc_id, version, title, body):
+    """Insert the chunks of one version with NULL vectors and COMMIT, then embed the first KB_DOC_EMBED_NOW of them in
+    separate per-batch transactions (a big doc must not hold one transaction open for the whole embedding run). The rest
+    stays NULL for `kb embed-missing` (nightly). Returns (chunks, embedded now). The caller must have no other
+    uncommitted work it cannot afford to commit: add/update call this last."""
+    conn = cur.connection
+    chunks = chunk_text(body)
+    cur.executemany("INSERT INTO kb_doc_chunk(doc_id, version, ordinal, text) VALUES (%s,%s,%s,%s)",
+                    [(doc_id, version, n, c) for n, c in enumerate(chunks)])
+    conn.commit()
+    done = 0
+    for i in range(0, min(len(chunks), EMBED_NOW), EMBED_BATCH):
+        batch = chunks[i:min(i + EMBED_BATCH, EMBED_NOW)]
+        v = embed([doc_passage(title, c) for c in batch], timeout=DOC_EMBED_TIMEOUT)
+        if not v:
+            break
+        for n, vec in enumerate(v, start=i):
+            cur.execute("UPDATE kb_doc_chunk SET embedding=%s::vector WHERE doc_id=%s AND version=%s AND ordinal=%s",
+                        (str(vec), doc_id, version, n))
+        conn.commit()
+        done += len(batch)
+    return len(chunks), done
+
+
+def pending_note(n, nv):
+    return "" if nv == n else (f" [{n - nv} of {n} chunks without a vector yet (kb-embed down or over KB_DOC_EMBED_NOW={EMBED_NOW}): "
+                               f"text search works now, semantic search after `kb embed-missing` (nightly)]")
+
+
+def doc_event(cur, doc_id, action, actor, note=None):
+    cur.execute("INSERT INTO kb_doc_event(doc_id,action,actor,note) VALUES (%s,%s,%s,%s)", (doc_id, action, actor, note))
+
+
+def doc_ref(cur, project, ref, lock=False):
+    """A doc by numeric id or by slug (this project first, then global)."""
+    sfx = " FOR UPDATE" if lock else ""
+    if str(ref).isdigit():
+        cur.execute("SELECT * FROM kb_doc WHERE id=%s" + sfx, (int(ref),))
+    else:
+        cur.execute("SELECT * FROM kb_doc WHERE slug=%s AND project IN (%s, 'global') ORDER BY (project=%s) DESC LIMIT 1" + sfx,
+                    (ref, project, project))
+    r = cur.fetchone()
+    if not r:
+        sys.exit(f"no such doc: {ref}")
+    return r
+
+
+def read_doc_text(a, required):
+    """--file PATH (or -) or --body TEXT (or -). Returns the normalised text or None when neither is given."""
+    if a.file and a.body is not None:
+        sys.exit("give --file or --body, not both")
+    if a.file:
+        txt = sys.stdin.read() if a.file == "-" else Path(a.file).read_text()
+    elif a.body is not None:
+        txt = read_body(a.body)
+    elif required:
+        sys.exit("a document needs --file PATH or --body (text or - for stdin)")
+    else:
+        return None
+    txt = txt.replace("\r\n", "\n").replace("\x00", "").strip()
+    if not txt:
+        sys.exit("the document text is empty")
+    return txt
+
+
+def kb_size(n):
+    return f"{n / 1000:.1f} KB" if n >= 1000 else f"{n} B"
+
+
+def fmt_doc_line(d):
+    st = "" if d["status"] == "active" else f" [{d['status']}]"
+    return f"doc#{d['id']} [{d['kind']}] {d['slug']}: {d['title']}{st}"
+
+
+def fmt_doc_hit(d):
+    return f"  {fmt_doc_line(d)}\n      ↳ {d['snippet']}" + (f"   [{d['score']:.3f} lex={d['lex']:.1f} sim={(d['sim'] or 0):.2f}]" if os.environ.get("KB_DEBUG") else "")
+
+
+def doc_snippet(text, words, n=200):
+    """~n chars of the chunk around the first query word that occurs in it (else its start), on one line."""
+    flat = " ".join(text.split())
+    low = flat.lower()
+    pos = -1
+    for w in words:
+        i = low.find(w)
+        if i >= 0 and (pos < 0 or i < pos):
+            pos = i
+    if pos < 0:
+        return short(flat, n)
+    start = max(0, pos - n // 3)
+    return ("…" if start else "") + short(flat[start:], n)
+
+
+def search_docs(cur, project, text, limit, statuses=("active",), qv=_EMBED, strict=False):
+    """Hybrid search over doc chunks (current versions only): lexical (FTS on chunks + exact entities) and semantic
+    (vectors), fused by reciprocal rank per chunk; a doc scores by its best chunk (+ a little for further chunks).
+    strict=True (the docs section of `kb search`) keeps only clear matches; otherwise any hit of either method."""
+    q = tsquery_from_text(text)
+    ents = entities_from_text(text)
+    scope = dict(projects=[project, "global"], st=list(statuses))
+    cols = "c.id cid, c.text, c.ordinal, d.id, d.project, d.slug, d.title, d.kind, d.area, d.version, d.status"
+    chunks = {}
+    if q:
+        boost = " + ".join(f"%(b)s * (c.fts @@ to_tsquery('simple', %(e{i})s))::int" for i in range(len(ents))) or "0"
+        params = dict(scope, q=q, b=ENTITY_BOOST, lim=30)
+        for i, e in enumerate(ents):
+            params[f"e{i}"] = f"'{e}'"
+        cur.execute(f"""SELECT {cols}, (ts_rank_cd(c.fts, to_tsquery('simple', %(q)s)) + {boost})::float8 AS lex
+                        FROM kb_doc_chunk c JOIN kb_doc d ON d.id=c.doc_id AND d.version=c.version
+                        WHERE d.project = ANY(%(projects)s) AND d.status = ANY(%(st)s) AND c.fts @@ to_tsquery('simple', %(q)s)
+                        ORDER BY lex DESC, c.id LIMIT %(lim)s""", params)
+        for pos, r in enumerate(cur.fetchall()):
+            r["sim"] = None; r["score"] = 1.0 / (RRF_K + pos); chunks[r["cid"]] = r
+        # title / slug arm: a doc whose title or slug matches is represented by its first chunk
+        tboost = " + ".join(f"%(b)s * (d.fts @@ to_tsquery('simple', %(e{i})s))::int" for i in range(len(ents))) or "0"
+        cur.execute(f"""SELECT {cols}, (2 * ts_rank_cd(d.fts, to_tsquery('simple', %(q)s)) + {tboost})::float8 AS lex
+                        FROM kb_doc d JOIN kb_doc_chunk c ON c.doc_id=d.id AND c.version=d.version AND c.ordinal=0
+                        WHERE d.project = ANY(%(projects)s) AND d.status = ANY(%(st)s) AND d.fts @@ to_tsquery('simple', %(q)s)
+                        ORDER BY lex DESC, d.id LIMIT 10""", params)
+        for pos, r in enumerate(cur.fetchall()):
+            if r["cid"] in chunks:
+                chunks[r["cid"]]["lex"] += r["lex"]; chunks[r["cid"]]["score"] += 1.0 / (RRF_K + pos)
+            else:
+                r["sim"] = None; r["score"] = 1.0 / (RRF_K + pos); chunks[r["cid"]] = r
+    if qv is _EMBED:
+        qv = embed([f"query: {text}"])
+    if qv:
+        try:
+            with cur.connection.transaction():   # keep the filtered HNSW scan from running dry (pgvector >= 0.8)
+                cur.execute("SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)")
+        except Exception:
+            pass
+        cur.execute(f"""SELECT {cols}, (1 - (c.embedding <=> %(v)s::vector))::float8 AS sim
+                        FROM kb_doc_chunk c JOIN kb_doc d ON d.id=c.doc_id AND d.version=c.version
+                        WHERE d.project = ANY(%(projects)s) AND d.status = ANY(%(st)s) AND c.embedding IS NOT NULL
+                        ORDER BY c.embedding <=> %(v)s::vector LIMIT 30""", dict(scope, v=str(qv[0])))
+        for pos, r in enumerate(cur.fetchall()):
+            if r["cid"] in chunks:
+                chunks[r["cid"]]["sim"] = r["sim"]; chunks[r["cid"]]["score"] += 1.0 / (RRF_K + pos)
+            else:
+                r["lex"] = 0.0; r["score"] = 1.0 / (RRF_K + pos); chunks[r["cid"]] = r
+    words = [w.lower() for w in re.findall(r"[\w][\w.-]{2,}", text) if w.lower() not in STOP]
+    stems = [w[:6] if len(w) > 6 else w for w in words]
+    docs = {}
+    for r in chunks.values():
+        hay = f"{r['title']} {r['slug']} {r['text']}".lower()
+        r["ents"] = sum(1 for e in ents if e in hay) if r["lex"] > 0 else 0   # no bonus for vector-only chunks
+        r["score"] += 0.03 * r["ents"]
+        sim, lex = r["sim"] or 0.0, r["lex"]
+        if not (sim >= DOC_VEC_MIN or r["ents"] > 0 or (lex > 0 and lex >= (DOC_LEX_MIN if strict else 0.0))):
+            continue
+        d = docs.get(r["id"])
+        if d is None:
+            r["snippet"] = doc_snippet(r["text"], stems)
+            r["extra"] = 0.0
+            docs[r["id"]] = r
+        elif r["score"] > d["score"]:
+            r["snippet"] = doc_snippet(r["text"], stems)
+            r["extra"] = d["extra"] + d["score"] * 0.1
+            docs[r["id"]] = r
+        else:
+            d["extra"] += r["score"] * 0.1
+    res = sorted(docs.values(), key=lambda r: (-(r["score"] + r["extra"]), -r["id"]))
+    for r in res:
+        r["score"] += r["extra"]
+    return res[:limit]
+
+
+def cmd_doc_add(a, cur):
+    if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", a.slug) or a.slug.isdigit():
+        sys.exit("--slug: lowercase letters, digits and single dashes (no '--', not all digits), e.g. kb-phase2-review")
+    if "--" in a.project or a.project.endswith("-"):
+        sys.exit("project names for docs may not contain '--' or end with '-' (export file names)")
+    if len(a.title) > 200:
+        sys.exit("--title is limited to 200 chars")
+    body = read_doc_text(a, True)
+    secret_gate(title=a.title, body=body)
+    errs = lint(cur, a.project, None, a.area, None, True)
+    if errs:
+        print("REFUSED (quality gate):\n- " + "\n- ".join(errs)); sys.exit(4)
+    if a.author == "owner" and not a.source:
+        sys.exit("owner doc: give --source <owner message ref>")
+    cur.execute("SELECT id, title FROM kb_doc WHERE project=%s AND slug=%s", (a.project, a.slug))
+    ex = cur.fetchone()
+    if ex:
+        print(f"REFUSED: slug {a.slug} already exists as doc#{ex['id']} ({ex['title']}).")
+        print(f"Choose: `kb doc update {ex['id']} --file ...` (new version) or another --slug.")
+        sys.exit(2)
+    cur.execute("""INSERT INTO kb_doc(project,slug,title,kind,area,body,source,author,updated_by)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                (a.project, a.slug, a.title, a.kind, a.area, body, a.source, a.author, a.author))
+    i = cur.fetchone()["id"]
+    doc_event(cur, i, "add", a.author, a.source)
+    n, nv = store_chunks(cur, i, 1, a.title, body)
+    print(f"doc#{i} added ({a.slug}, {kb_size(len(body))}, {n} chunks)" + pending_note(n, nv))
+
+
+def cmd_doc_update(a, cur):
+    d = doc_ref(cur, a.project, a.ref, lock=True)
+    guard_hygiene("update", d["author"])
+    if d["status"] != "active":
+        sys.exit(f"doc#{d['id']} is {d['status']}; only active docs can be updated")
+    if d["author"] == "owner" and a.actor != "owner" and not a.source:
+        sys.exit("owner doc: give --source <owner message ref>")
+    body = read_doc_text(a, False)
+    title = a.title if a.title is not None else d["title"]
+    if len(title) > 200:
+        sys.exit("--title is limited to 200 chars")
+    if a.area is not None:
+        errs = lint(cur, d["project"], None, a.area, None, True)
+        if errs:
+            print("REFUSED (quality gate):\n- " + "\n- ".join(errs)); sys.exit(4)
+    secret_gate(title=a.title, body=body)
+    new_version = (body is not None and body != d["body"]) or title != d["title"]
+    if not new_version and a.area is None and a.kind is None and a.source is None:
+        sys.exit("nothing to update (the text is identical)" if body is not None else "nothing to update")
+    sets, p = [], []
+    src = a.source
+    if src is not None and d["source"]:   # --source appends (the first source is evidence too)
+        src = d["source"] if src in d["source"] else f"{d['source']}; {src}"
+    for f, v in (("kind", a.kind), ("area", a.area), ("source", src)):
+        if v is not None: sets.append(f"{f}=%s"); p.append(v)
+    msg = []
+    newbody = body if body is not None else d["body"]
+    if new_version:
+        v = d["version"]
+        cur.execute("""INSERT INTO kb_doc_version(doc_id,version,title,body,written_by,written_at,replaced_by,note)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (d["id"], v, d["title"], d["body"], d["updated_by"], d["body_updated_at"], a.actor, a.note))
+        cur.execute("UPDATE kb_doc_chunk SET embedding=NULL WHERE doc_id=%s AND version=%s", (d["id"], v))
+        sets += ["title=%s", "body=%s", "version=%s", "updated_by=%s", "body_updated_at=now()"]
+        p += [title, newbody, v + 1, a.actor]
+        msg.append(f"v{v} -> v{v + 1}")
+    cur.execute(f"UPDATE kb_doc SET {', '.join(sets)}, updated_at=now() WHERE id=%s", p + [d["id"]])
+    doc_event(cur, d["id"], "update", a.actor, a.note)
+    pend = ""
+    if new_version:
+        n, nv = store_chunks(cur, d["id"], d["version"] + 1, title, newbody)
+        msg.append(f"{n} chunks")
+        pend = pending_note(n, nv)
+    print(f"doc#{d['id']} updated" + (f" ({', '.join(msg)})" if msg else " (metadata)") + pend)
+
+
+def cmd_doc_show(a, cur):
+    d = doc_ref(cur, a.project, a.ref)
+    ver = a.version or d["version"]
+    if ver == d["version"]:
+        title, body, meta = d["title"], d["body"], f"written {d['body_updated_at']:%Y-%m-%d %H:%M} by {d['updated_by']}"
+    else:
+        cur.execute("SELECT * FROM kb_doc_version WHERE doc_id=%s AND version=%s", (d["id"], ver))
+        v = cur.fetchone()
+        if not v: sys.exit(f"doc#{d['id']} has no version {ver} (current is v{d['version']}; `kb doc history {d['id']}`)")
+        title, body, meta = v["title"], v["body"], f"written {v['written_at']:%Y-%m-%d %H:%M} by {v['written_by']}, replaced {v['replaced_at']:%Y-%m-%d}"
+    print(fmt_doc_line(d) + ("" if ver == d["version"] else f"  [title of v{ver}: {title}]"))
+    print(f"  project={d['project']} kind={d['kind']} area={','.join(d['area']) or '-'} version={ver}/{d['version']} "
+          f"author={d['author']} created={d['created_at']:%Y-%m-%d}" + (f" source={d['source']}" if d["source"] else ""))
+    print(f"  {meta}")
+    cur.execute("SELECT id, topic_key FROM kb_entry WHERE doc_ids @> ARRAY[%s::bigint] AND status='active' ORDER BY id", (d["id"],))
+    refs = cur.fetchall()
+    if refs:
+        print("  referenced by: " + "; ".join(f"#{r['id']} {r['topic_key']}" for r in refs))
+    print("\n" + body)
+
+
+def cmd_doc_list(a, cur):
+    sql, p = ("SELECT d.*, length(d.body) size FROM kb_doc d WHERE d.project = ANY(%s) AND d.status = ANY(%s)",
+              [[a.project, "global"], ["active", "archived"] if a.all else ["active"]])
+    if a.kind: sql += " AND d.kind=%s"; p.append(a.kind)
+    if a.area: sql += " AND %s = ANY(d.area)"; p.append(a.area)
+    cur.execute(sql + " ORDER BY d.updated_at DESC, d.id DESC", p)
+    rows = cur.fetchall()
+    for d in rows:
+        print(f"{fmt_doc_line(d)}  (v{d['version']}, {kb_size(d['size'])}, {d['updated_at']:%Y-%m-%d}, area={','.join(d['area']) or '-'})")
+    if not rows:
+        print("(no docs)")
+
+
+def cmd_doc_search(a, cur):
+    rows = search_docs(cur, a.project, " ".join(a.words), a.n, ("active", "archived") if a.all else ("active",))
+    for d in rows:
+        print(fmt_doc_hit(d))
+    if not rows:
+        print("(no docs found — try other words or `kb doc list`)")
+
+
+def cmd_doc_history(a, cur):
+    d = doc_ref(cur, a.project, a.ref)
+    print(fmt_doc_line(d))
+    cur.execute("SELECT version, title, written_by, written_at, replaced_by, replaced_at, note, length(body) size "
+                "FROM kb_doc_version WHERE doc_id=%s ORDER BY version", (d["id"],))
+    for v in cur.fetchall():
+        print(f"  v{v['version']}: {v['written_at']:%Y-%m-%d %H:%M} by {v['written_by']}, {kb_size(v['size'])}; "
+              f"replaced {v['replaced_at']:%Y-%m-%d} by {v['replaced_by']}" + (f" — {v['note']}" if v["note"] else ""))
+    print(f"  v{d['version']} (current): {d['body_updated_at']:%Y-%m-%d %H:%M} by {d['updated_by']}, {kb_size(len(d['body']))}")
+    cur.execute("SELECT action, actor, note, at FROM kb_doc_event WHERE doc_id=%s AND action NOT IN ('add','update') ORDER BY id", (d["id"],))
+    for e in cur.fetchall():
+        print(f"  {e['at']:%Y-%m-%d} {e['action']} by {e['actor']}" + (f" — {e['note']}" if e["note"] else ""))
+
+
+def cmd_doc_archive(a, cur):
+    d = doc_ref(cur, a.project, a.ref, lock=True)
+    guard_hygiene("archive", d["author"])
+    if d["status"] == "archived":
+        sys.exit(f"doc#{d['id']} is already archived")
+    if d["author"] == "owner" and not a.note:
+        sys.exit("owner doc: archiving needs --note with the owner's message ref")
+    cur.execute("UPDATE kb_doc SET status='archived', updated_at=now() WHERE id=%s", (d["id"],))
+    doc_event(cur, d["id"], "archive", a.actor, a.note)
+    print(f"doc#{d['id']} -> archived")
+
+
+def cmd_doc_chunks(a, cur):
+    """Debug: show how a file would be chunked (no DB writes)."""
+    for n, c in enumerate(chunk_text(Path(a.file).read_text())):
+        print(f"--- chunk {n} ({len(c)} chars)\n{c}")
+
+
+def cmd_doc(a, cur):
+    {"add": cmd_doc_add, "update": cmd_doc_update, "show": cmd_doc_show, "list": cmd_doc_list, "search": cmd_doc_search,
+     "history": cmd_doc_history, "archive": cmd_doc_archive, "chunks": cmd_doc_chunks}[a.doc_cmd](a, cur)
+
+
+def has_docs(cur):
+    cur.execute("SELECT to_regclass('public.kb_doc_chunk') IS NOT NULL AS ok")
+    return cur.fetchone()["ok"]
+
+
+def check_doc_ids(cur, ids):
+    if not ids:
+        return
+    cur.execute("SELECT id FROM kb_doc WHERE id = ANY(%s)", (ids,))
+    missing = set(ids) - {r["id"] for r in cur.fetchall()}
+    if missing:
+        sys.exit("--doc: no such doc id " + ", ".join(f"#{i}" for i in sorted(missing)))
+
+
+def parse_ids(v):
+    try:
+        return sorted({int(x.strip().lstrip("#")) for x in v.split(",") if x.strip()})
+    except ValueError:
+        raise argparse.ArgumentTypeError("--doc takes doc ids, e.g. 3,5")
+
+
+def main():
+    global STDIN_TEXT
+    ap = argparse.ArgumentParser(prog="kb", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-p", "--project", default=project_default())
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    actor = os.environ.get("KB_AUTHOR", "agent")
+
+    s = sp.add_parser("search", help="hybrid search (multilingual); --all includes superseded/archived/expired")
+    s.add_argument("words", nargs="+"); s.add_argument("-n", type=int, default=10)
+    s.add_argument("--all", action="store_true", help="include superseded/archived/expired (labelled with status)")
+    s.add_argument("--full", action="store_true")
+    s.add_argument("--no-docs", action="store_true", help="skip the short matching-docs section")
+    s = sp.add_parser("show"); s.add_argument("ids", nargs="+", type=int)
+    s = sp.add_parser("list"); s.add_argument("--kind", choices=KINDS); s.add_argument("--area")
+    s.add_argument("--status", default="active"); s.add_argument("--priority", choices=["core", "normal", "low"])
+    s = sp.add_parser("history", help="chain of one topic key (argument: key or entry id)")
+    s.add_argument("key"); s.add_argument("--full", action="store_true")
+
+    def entry_args(s, required):
+        s.add_argument("--title", required=required); s.add_argument("--body", required=required, help="text or - for stdin")
+        s.add_argument("--why"); s.add_argument("--keywords", help="extra search words: synonyms, other languages, the words people actually use")
+        s.add_argument("--area", type=lambda v: [x.strip() for x in v.split(",") if x.strip()])
+        s.add_argument("--source"); s.add_argument("--priority", choices=["core", "normal", "low"])
+        s.add_argument("--review-by", dest="review_by")
+        s.add_argument("--doc", type=parse_ids, help="doc ids this entry points to (`kb doc show <id>`), e.g. 3,5; replaces the list")
+    s = sp.add_parser("add"); s.add_argument("--kind", required=True, choices=KINDS); s.add_argument("--key", required=True)
+    entry_args(s, True); s.add_argument("--author", default=actor); s.add_argument("--force", action="store_true")
+    s.add_argument("--propose", action="store_true", help="store as status=proposed (needs the owner's explicit yes)")
+    s.add_argument("--replaces", type=int, help="with --propose: id of the active entry this proposal replaces (`kb approve` then supersedes it)")
+    s.set_defaults(area_default=True)
+    s = sp.add_parser("update"); s.add_argument("id", type=int); entry_args(s, False)
+    s.add_argument("--actor", default=actor); s.add_argument("--note")
+    s = sp.add_parser("supersede"); s.add_argument("id", type=int); entry_args(s, False)
+    s.add_argument("--kind", choices=KINDS); s.add_argument("--author", default=actor)
+    for name in ("archive", "approve", "reject", "verify"):
+        s = sp.add_parser(name); s.add_argument("id", type=int); s.add_argument("--note"); s.add_argument("--actor", default=actor)
+        if name == "approve":
+            s.add_argument("--source", help='owner\'s yes as a message ref, e.g. "TG 2087" (required)')
+    ds = sp.add_parser("doc", help="documents (reports, journals, incidents, handoffs): add/update/show/list/search/history/archive")
+    dsp = ds.add_subparsers(dest="doc_cmd", required=True)
+    def doc_text_args(s):
+        s.add_argument("--file", help="read the text from PATH (- = stdin)"); s.add_argument("--body", help="text, or - for stdin")
+    s = dsp.add_parser("add"); s.add_argument("--slug", required=True); s.add_argument("--title", required=True)
+    s.add_argument("--kind", required=True, choices=DOC_KINDS)
+    s.add_argument("--area", type=lambda v: [x.strip() for x in v.split(",") if x.strip()], default=[])
+    doc_text_args(s); s.add_argument("--source"); s.add_argument("--author", default=actor)
+    s = dsp.add_parser("update", help="new text and/or title = new version (the old one is kept); area/kind/source change in place")
+    s.add_argument("ref", help="doc id or slug"); doc_text_args(s); s.add_argument("--title"); s.add_argument("--kind", choices=DOC_KINDS)
+    s.add_argument("--area", type=lambda v: [x.strip() for x in v.split(",") if x.strip()]); s.add_argument("--source")
+    s.add_argument("--note", help="why the old version was replaced"); s.add_argument("--actor", default=actor)
+    s = dsp.add_parser("show"); s.add_argument("ref"); s.add_argument("--version", type=int)
+    s = dsp.add_parser("list"); s.add_argument("--kind", choices=DOC_KINDS); s.add_argument("--area")
+    s.add_argument("--all", action="store_true", help="include archived")
+    s = dsp.add_parser("search", help="hybrid (text + semantic over chunks): doc, best snippet")
+    s.add_argument("words", nargs="+"); s.add_argument("-n", type=int, default=5); s.add_argument("--all", action="store_true")
+    s = dsp.add_parser("history"); s.add_argument("ref")
+    s = dsp.add_parser("archive"); s.add_argument("ref"); s.add_argument("--note"); s.add_argument("--actor", default=actor)
+    s = dsp.add_parser("chunks", help="debug: show how a file would be chunked"); s.add_argument("file")
+    s = sp.add_parser("core"); s.add_argument("--hook", action="store_true")
+    sp.add_parser("hook-prompt")
+    s = sp.add_parser("subagent-context", help="SubagentStart hook: core rules for a subagent (<= 4000 chars)")
+    s.add_argument("--plain", action="store_true", help="plain text instead of hook JSON")
+    sp.add_parser("areas", help="list the area vocabulary with counts")
+    sp.add_parser("embed-missing", help="[admin] compute vectors for entries without one (gardener backfill)")
+    s = sp.add_parser("hint", help="hook-style hints for a text (e.g. a voice transcript); text or stdin")
+    s.add_argument("text", nargs="*"); s.add_argument("--msg-id", help="Telegram message id: also store the transcript on that inbox row")
+    s = sp.add_parser("inbox", help="owner-message archive: `inbox [--unprocessed]`, `inbox search <words>`, `inbox mark <id>... [--note ..]`")
+    s.add_argument("args", nargs="*"); s.add_argument("--unprocessed", action="store_true")
+    s.add_argument("-n", type=int, default=20); s.add_argument("--full", action="store_true"); s.add_argument("--note")
+    s.add_argument("--oldest-age", action="store_true", help="print the age in days of the oldest unprocessed row (0 if none)")
+    s.add_argument("--count", action="store_true", help="print the number of unprocessed rows")
+    s = sp.add_parser("by-source", help="entries whose source field contains the text, e.g. 'TG 1042'"); s.add_argument("text")
+    s = sp.add_parser("review-queue", help="active entries past review_by (still valid; verify or supersede them)")
+    s.add_argument("--within", type=int, default=0, help="also list entries due within N days")
+    sp.add_parser("garden", help="[admin] report only; changes nothing")
+    s = sp.add_parser("export", help="[admin] Markdown mirror of active entries"); s.add_argument("dir", nargs="?", default=str(EXPORT_DIR))
+    s = sp.add_parser("migrate", help="[admin] apply schema/NNN-*.sql, sync kb_app role and grants")
+    s.add_argument("--status", action="store_true"); s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--with-deferred", action="store_true", help="also apply migrations marked kb:after-deploy")
+    sp.add_parser("stats")
+
+    a = ap.parse_args()
+    if a.cmd == "add":
+        a.area = a.area or []; a.priority = a.priority or "normal"
+    if a.cmd == "supersede" and a.body is None:
+        sys.exit("supersede needs --body (the new rule text)")
+    if a.cmd == "inbox":
+        a.action, a.words, a.ids = "list", [], []
+        if a.args and a.args[0] == "search":
+            a.action, a.words = "search", a.args[1:]
+        elif a.args and a.args[0] == "mark":
+            a.action = "mark"
+            try: a.ids = [int(x.lstrip("#")) for x in a.args[1:]]
+            except ValueError: sys.exit("inbox mark <id>... (numbers)")
+        elif a.args:
+            sys.exit("inbox: unknown action; use search / mark / --unprocessed")
+    if a.cmd == "hook-prompt":
+        STDIN_TEXT = sys.stdin.read()
+    try:
+        conn = connect(admin=a.cmd in ADMIN_CMDS)
+    except Exception as e:
+        if HOOK: raise
+        sys.exit(f"kb: cannot connect: {e}")
+    with conn, conn.cursor() as cur:
+        fn = {"search": cmd_search, "show": cmd_show, "list": cmd_list, "history": cmd_history,
+              "add": cmd_add, "update": cmd_update, "supersede": cmd_supersede, "verify": cmd_verify,
+              "core": cmd_core, "hook-prompt": cmd_hook_prompt, "subagent-context": cmd_subagent_context,
+              "areas": cmd_areas, "embed-missing": cmd_embed_missing, "hint": cmd_hint, "inbox": cmd_inbox,
+              "review-queue": cmd_review_queue, "by-source": cmd_by_source, "garden": cmd_garden, "migrate": cmd_migrate,
+              "export": cmd_export, "stats": cmd_stats, "doc": cmd_doc}.get(a.cmd)
+        if fn:
+            fn(a, cur)
+        elif a.cmd == "archive":
+            cmd_status(a, cur, "archived", "archive")
+        elif a.cmd == "approve":
+            cmd_status(a, cur, "active", "approve")
+        elif a.cmd == "reject":
+            cmd_status(a, cur, "archived", "reject")
+
+
+def hook_event(argv):
+    """SessionStart / UserPromptSubmit / SubagentStart if this invocation is a hook, else None."""
+    if "hook-prompt" in argv: return "UserPromptSubmit"
+    if "subagent-context" in argv and "--plain" not in argv: return "SubagentStart"
+    if "core" in argv and "--hook" in argv: return "SessionStart"
+    return None
+
+
+def run_hook(event_name):
+    """Hooks never fail loudly-to-the-session-runner: any problem becomes ONE visible line in the context, a line in
+    $KB_STATE_DIR/hook-errors.log, exit code 0. Output is buffered so a late failure cannot leave half a JSON."""
+    global HOOK
+    HOOK = True
+    real = sys.stdout
+    buf = io.StringIO()
+    sys.stdout = buf
+    err = None
+
+    def _alarm(*_):
+        raise TimeoutError(f"hook watchdog {WATCHDOG_S} s")
+    signal.signal(signal.SIGALRM, _alarm)
+    signal.alarm(WATCHDOG_S)
+    try:
+        main()
+    except SystemExit as e:
+        if e.code not in (0, None):
+            err = e
+    except BaseException as e:
+        err = e
+    finally:
+        signal.alarm(0)
+        sys.stdout = real
+    project = project_default()
+    for i, x in enumerate(sys.argv):
+        if x in ("-p", "--project") and i + 1 < len(sys.argv):
+            project = sys.argv[i + 1]
+    if event_name == "UserPromptSubmit" and STDIN_TEXT and not INBOX_SAVED:
+        # whatever happened (DB down, hang, insert error): the owner's message goes to the spool, never lost
+        try:
+            rows = INBOX_ROWS or parse_channel_messages(json.loads(STDIN_TEXT).get("prompt", ""), project)
+            spool_inbox(rows)
+            if rows:
+                log_error(event_name, f"{len(rows)} owner message(s) spooled to {SPOOL.name}")
+        except ValueError:
+            pass    # stdin was not JSON (already logged)
+        except Exception as e2:
+            log_error(event_name, f"SPOOL FAILED, owner message not archived: {type(e2).__name__}: {e2}")
+    if err is None:
+        sys.stdout.write(buf.getvalue())
+        sys.exit(0)
+    detail = re.sub(r"password=\S+", "password=***", f"{type(err).__name__}: {err}")
+    detail = short(detail.replace("\n", " "), 140)
+    log_error(event_name, f"{detail} (project {project})")
+    msg = f"⚠ KB unavailable ({detail}): grep {EXPORT_DIR}/{project}--*.md"
+    print(hook_json(event_name, msg, warn=True))
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    ev = hook_event(sys.argv[1:])
+    if ev:
+        run_hook(ev)
+    else:
+        main()

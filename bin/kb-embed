@@ -1,0 +1,57 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["fastembed>=0.7"]
+# ///
+"""kb-embed — local multilingual embedding service for kb.
+
+Keeps the model in memory so the per-message kb hook gets a vector in tens of milliseconds.
+Default model: intfloat/multilingual-e5-large (1024-dim; callers add the "query: " / "passage: " prefixes). The schema
+stores vector(1024): another model needs another dimension in the schema and recalibrated thresholds (KB_VEC_MIN).
+Paraphrase-style models (e.g. paraphrase-multilingual-mpnet-base-v2) are trained for sentence similarity, not for
+query -> document retrieval, and ranked the right entry far down in our tests: prefer a retrieval-trained model.
+Config (environment): KB_EMBED_MODEL, KB_EMBED_PORT (default 8411), KB_EMBED_CACHE (model cache directory,
+default $XDG_CACHE_HOME/kb-embed), KB_EMBED_THREADS (default 4). Listens on 127.0.0.1 only.
+API: POST /embed {"texts": [...]} -> {"vectors": [[...], ...]} (max 256 texts per request);  GET /health -> {"model": ..., "dim": 1024}
+Run it as a systemd user unit (see README).
+"""
+import json, os, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from fastembed import TextEmbedding
+
+MODEL = os.environ.get("KB_EMBED_MODEL", "intfloat/multilingual-e5-large")
+CACHE = os.environ.get("KB_EMBED_CACHE") or str(Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "kb-embed")
+THREADS = int(os.environ.get("KB_EMBED_THREADS", "4"))
+PORT = int(os.environ.get("KB_EMBED_PORT", "8411"))
+
+t0 = time.time()
+model = TextEmbedding(model_name=MODEL, cache_dir=CACHE, threads=THREADS)
+DIM = len(next(iter(model.embed(["warmup"]))))
+print(f"kb-embed: {MODEL} dim={DIM} loaded in {time.time()-t0:.1f}s", flush=True)
+
+
+class H(BaseHTTPRequestHandler):
+    def _send(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+    def do_GET(self):
+        self._send(200, {"model": MODEL, "dim": DIM}) if self.path == "/health" else self._send(404, {})
+
+    def do_POST(self):
+        if self.path != "/embed":
+            return self._send(404, {})
+        try:
+            texts = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))["texts"][:256]
+            vecs = [v.tolist() for v in model.embed([str(t)[:4000] for t in texts])]
+            self._send(200, {"vectors": vecs})
+        except Exception as e:
+            self._send(400, {"error": str(e)})
+
+    def log_message(self, *a):
+        pass
+
+
+ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
