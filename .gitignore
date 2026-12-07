@@ -1,0 +1,12 @@
+# local state and data: NEVER commit
+export/
+*.dump
+*.pgpass
+pgpass
+app.pgpass
+kb.env
+.env
+.zbx_token
+backups/
+__pycache__/
+*.pyc
