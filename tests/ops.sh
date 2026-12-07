@@ -81,6 +81,8 @@ out="$(KB_CLAUDE=/bin/false "$HERE/ops/weekly-hygiene.sh" 2>&1)"; rc=$?
 
 # 6. importer (migration JSONL -> entries)
 cp "$HERE/tests/fixtures/import-sample.jsonl" "$T/import.jsonl"
+# the secret-shaped value is generated here so the repo never carries one
+sed -i "s/@FAKE_SECRET@/$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')/" "$T/import.jsonl"
 out="$("$HERE/ops/import.py" demo-import "$T/import.jsonl" 2>&1)"
 { [[ "$out" == "imported 2, rejected 2, collisions 1, drops 1"* ]] || [[ "$out" == "imported 3, rejected 1, collisions 1, drops 1"* ]]; } && ok "import.py: $(printf '%s' "$out" | cut -d'>' -f1)" || bad "import: ${out:0:300}"
 grep -q "wiki.location -> wiki.location-2" "$T/import-report.txt" && ok "import.py: key collision suffixed and reported" || bad "import collision report: $(cat "$T/import-report.txt")"

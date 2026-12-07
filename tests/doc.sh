@@ -186,6 +186,7 @@ for q in "SELECT count(*) FROM kb_doc_version" "UPDATE kb_doc_chunk SET embeddin
 done
 
 # 10b. review fixes: secret gate, big docs, search arms, source append, collision-free names
+FAKE_BEARER="$(printf 'z%.0s' $(seq 30))"   # built at run time: no literal secret-shaped string in the repo
 FAKE_TOKEN="ghp_$(printf 'a%.0s' $(seq 30))"; FAKE_KEY="-----BEGIN OPENSSH PRIVATE KEY-----"$'\n'"$(printf 'QUJD%.0s' $(seq 20))"$'\n'"-----END OPENSSH PRIVATE KEY-----"
 ents0=$(sql "select count(*) from kb_entry"); docs0=$(sql "select count(*) from kb_doc")
 out="$(kb doc add --slug sec1 --title "t" --kind note --area kb --body "token is $FAKE_TOKEN ok" 2>&1)"; rc=$?
@@ -193,7 +194,7 @@ out="$(kb doc add --slug sec1 --title "t" --kind note --area kb --body "token is
 out="$(kb doc add --slug sec2 --title "$FAKE_TOKEN" --kind note --area kb --body "x" 2>&1)"; [ $? = 4 ] && ok "secret gate: token in doc title" || bad "gate doc title: $out"
 out="$(printf '%s' "key:"$'\n'"$FAKE_KEY" | kb doc add --slug sec3 --title "t" --kind note --area kb --body - 2>&1)"; rc=$?
 { [ $rc = 4 ] && [[ "$out" == *"private key"* && "$out" == *"line 2"* ]]; } && ok "secret gate: private key, line number reported" || bad "gate key rc=$rc: ${out:0:200}"
-out="$(kb doc add --slug sec4 --title "t" --kind note --area kb --body "Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123" 2>&1)"; [ $? = 4 ] && ok "secret gate: Bearer token" || bad "gate bearer: $out"
+out="$(kb doc add --slug sec4 --title "t" --kind note --area kb --body "Authorization: Bearer $FAKE_BEARER" 2>&1)"; [ $? = 4 ] && ok "secret gate: Bearer token" || bad "gate bearer: $out"
 kb doc add --slug gate-target --title "Gate target" --kind note --area kb --body "clean text" >/dev/null 2>&1
 ents0=$(sql "select count(*) from kb_entry"); docs0=$(sql "select count(*) from kb_doc")
 out="$(kb doc update gate-target --body "now with $FAKE_TOKEN inside" 2>&1)"; [ $? = 4 ] && ok "secret gate: doc update" || bad "gate doc update: $out"

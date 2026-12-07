@@ -46,16 +46,17 @@ MSGID=7001   # fixed: ON CONFLICT dedupes, so the throw-away project holds exact
 PROMPT=$(python3 - "$MSGID" <<'PY'
 import json, sys
 m = sys.argv[1]
+fake = 'Smoke' + 'Fake' + 'Val' + '9' * 6   # built at run time, never a literal in the repo
 p = ('<channel source="plugin:telegram:telegram" chat_id="100200" message_id="%s" user="alice" user_id="100200" '
-     'ts="2026-01-15T10:00:00.000Z">а мониторинг токен где лежит? password: Sup3rS3cretValue</channel>\n'
-     '<channel source="plugin:telegram:telegram" chat_id="1" message_id="%s1" user="x" user_id="999" ts="2026-01-15T10:00:00.000Z">чужое</channel>' % (m, m))
+     'ts="2026-01-15T10:00:00.000Z">а мониторинг токен где лежит? password: %s</channel>\n'
+     '<channel source="plugin:telegram:telegram" chat_id="1" message_id="%s1" user="x" user_id="999" ts="2026-01-15T10:00:00.000Z">чужое</channel>' % (m, fake, m))
 print(json.dumps({"prompt": p}))
 PY
 )
 out="$(printf '%s' "$PROMPT" | KB_INBOX_PROJECT=smoketest "$KB" hook-prompt 2>&1)"; rc=$?
 { [ $rc -eq 0 ] && printf '%s' "$out" | jq_ctx 2>/dev/null | grep -q "#$MON"; } && ok "hook-prompt prints hints incl. #$MON" || bad "hook-prompt rc=$rc out=${out:0:200}"
 row="$("$KB" -p smoketest inbox -n 50 --full 2>&1 | grep "TG $MSGID " )"
-[[ "$row" == *"[REDACTED]"* && "$row" != *"Sup3rS3cret"* ]] && ok "inbox row stored, secret redacted" || bad "inbox row: ${row:0:200}"
+[[ "$row" == *"[REDACTED]"* && "$row" != *"SmokeFakeVal"* ]] && ok "inbox row stored, secret redacted" || bad "inbox row: ${row:0:200}"
 [ "$("$KB" -p smoketest inbox -n 50 | grep -c "TG ${MSGID}1 ")" = 0 ] && ok "stranger message not stored" || bad "stranger message stored"
 "$KB" -p smoketest inbox mark $("$KB" -p smoketest inbox --unprocessed -n 200 | sed -n 's/^#\([0-9]*\) .*/\1/p') --note "smoke test" >/dev/null 2>&1
 # 6b. channel parsing: text / voice / file, several tags in one prompt, redaction keeps prose, spool + watchdog
