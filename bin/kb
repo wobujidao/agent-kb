@@ -1216,6 +1216,7 @@ CHUNK_OVERLAP = 150                                              # tail of the p
 DOC_VEC_MIN = float(os.environ.get("KB_DOC_VEC_MIN", "0.82"))    # chunk similarity (passage vs query) below this = not relevant (same as entries)
 DOC_LEX_MIN = float(os.environ.get("KB_DOC_LEX_MIN", "0.6"))     # lexical rank bar for the short docs section of `kb search`
 EMBED_BATCH = 16
+EMBED_INLINE_BATCH = 4   # add/update embed in small batches: a CPU-only embedder can need ~3 s per chunk, and 16 per call overran the 30 s timeout
 DOC_EMBED_TIMEOUT = float(os.environ.get("KB_DOC_EMBED_TIMEOUT", "30"))   # seconds per batch of doc chunks in add/update (a slow CPU needs more)
 EMBED_NOW = int(os.environ.get("KB_DOC_EMBED_NOW", "32"))        # chunks embedded by add/update itself; the rest waits for `kb embed-missing` (nightly)
 
@@ -1288,8 +1289,8 @@ def store_chunks(cur, doc_id, version, title, body):
                     [(doc_id, version, n, c) for n, c in enumerate(chunks)])
     conn.commit()
     done = 0
-    for i in range(0, min(len(chunks), EMBED_NOW), EMBED_BATCH):
-        batch = chunks[i:min(i + EMBED_BATCH, EMBED_NOW)]
+    for i in range(0, min(len(chunks), EMBED_NOW), EMBED_INLINE_BATCH):
+        batch = chunks[i:min(i + EMBED_INLINE_BATCH, EMBED_NOW)]
         v = embed([doc_passage(title, c) for c in batch], timeout=DOC_EMBED_TIMEOUT)
         if not v:
             break
