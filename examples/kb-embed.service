@@ -1,0 +1,19 @@
+# systemd USER unit: ~/.config/systemd/user/kb-embed.service
+#   systemctl --user daemon-reload && systemctl --user enable --now kb-embed
+#   loginctl enable-linger "$USER"      # keep it running without an open login session
+# Edit ExecStart to the real path of bin/kb-embed. The first start downloads the model (~2.3 GB) into the cache.
+[Unit]
+Description=kb-embed: local multilingual embeddings for the kb knowledge DB
+After=network.target
+
+[Service]
+ExecStart=%h/kb/bin/kb-embed
+Environment=KB_EMBED_MODEL=intfloat/multilingual-e5-large
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=10
+MemoryMax=4G
+Nice=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,7 @@
+# Example crontab for the kb ops jobs (crontab -e). Adjust the repo path; times are local.
+# Config is read from ~/.config/kb/kb.env by every script.
+30 2,8,14,20 * * *  /path/to/kb/ops/backup.sh          >/dev/null 2>>"$HOME/.local/state/kb/cron-backup.err"
+10 3 * * *          /path/to/kb/ops/nightly.sh         >/dev/null 2>>"$HOME/.local/state/kb/cron-nightly.err"
+0  5 * * 0          /path/to/kb/ops/restore-drill.sh   >/dev/null 2>>"$HOME/.local/state/kb/cron-drill.err"
+17 * * * *          /path/to/kb/ops/canary.sh          >/dev/null 2>>"$HOME/.local/state/kb/cron-canary.err"
+0  6 * * 0          /path/to/kb/ops/weekly-hygiene.sh  >/dev/null 2>>"$HOME/.local/state/kb/cron-weekly.err"
