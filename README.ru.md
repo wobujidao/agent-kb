@@ -52,7 +52,7 @@ English version: [README.md](README.md).
 
 ```bash
 git clone <repo-url> ~/kb                                   # 1. получить код
-cd ~/my-agent-project                                       #    проект, в котором работает агент
+mkdir -p ~/my-agent-project && cd ~/my-agent-project       #    проект, в котором работает агент
 ~/kb/scripts/install.sh --project myproject --hooks-file .claude/settings.json   # 2. БД, схема, эмбеддинги, хуки (идемпотентно)
 ~/kb/bin/kb -p myproject add --kind fact --key net.office.vpn --area infra \
     --title "Office VPN endpoint is vpn.example.com" --body "UDP 51820, address 203.0.113.10." --keywords "vpn endpoint впн"   # 3. первая запись
@@ -398,6 +398,8 @@ erDiagram
 | `--no-embed` | не ставить systemd user-юнит `kb-embed` (вы сами запускаете `bin/kb-embed`, например без systemd) |
 | `--cron` | поставить cron-блок ops (бэкап, ночная задача, проверка восстановления, канарейка, недельная гигиена) между маркерами; повторный запуск заменяет блок |
 | `--dry-run` | напечатать план, ничего не менять |
+
+> **Общий хост?** Если контейнер `kb-postgres` уже существует, установщик использует его. Для отдельного экземпляра задайте свои `KB_CONTAINER`, `KB_VOLUME` и `KB_DB_PORT` при первом запуске.
 
 Настройки вроде `KB_DB_PORT`, `KB_CONTAINER`, `KB_VOLUME` можно передать в окружении первого запуска
 (`KB_DB_PORT=5440 scripts/install.sh --project shop`); они записываются в `kb.env`.

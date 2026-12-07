@@ -52,7 +52,7 @@ Five commands from zero to a working knowledge base for one project (replace `<r
 
 ```bash
 git clone <repo-url> ~/kb                                   # 1. get the code
-cd ~/my-agent-project                                       #    the project your agent works in
+mkdir -p ~/my-agent-project && cd ~/my-agent-project       #    the project your agent works in
 ~/kb/scripts/install.sh --project myproject --hooks-file .claude/settings.json   # 2. DB, schema, embeddings, hooks (idempotent)
 ~/kb/bin/kb -p myproject add --kind fact --key net.office.vpn --area infra \
     --title "Office VPN endpoint is vpn.example.com" --body "UDP 51820, address 203.0.113.10." --keywords "vpn endpoint"   # 3. first entry
@@ -400,6 +400,8 @@ config, container, areas or entry), prints a heading and the result of every ste
 | `--no-embed` | do not install the `kb-embed` systemd user unit (you run `bin/kb-embed` yourself, e.g. no systemd) |
 | `--cron` | install the ops cron block (backup, nightly, restore drill, canary, weekly hygiene) between marker comments; re-running replaces it |
 | `--dry-run` | print what would be done, change nothing |
+
+> **Shared host?** If a container named `kb-postgres` already exists, the installer reuses it. To run a separate instance, set your own `KB_CONTAINER`, `KB_VOLUME` and `KB_DB_PORT` on the first run.
 
 Settings such as `KB_DB_PORT`, `KB_CONTAINER`, `KB_VOLUME` can be given in the environment of the first run
 (`KB_DB_PORT=5440 scripts/install.sh --project shop`); they are written into `kb.env`.
