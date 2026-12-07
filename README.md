@@ -1,5 +1,7 @@
 # kb — a knowledge database for coding agents
 
+**English** · [Русский](README.ru.md)
+
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![PostgreSQL 18](https://img.shields.io/badge/PostgreSQL-18-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![pgvector](https://img.shields.io/badge/pgvector-semantic%20search-blueviolet)](https://github.com/pgvector/pgvector)
