@@ -739,6 +739,12 @@ The headless agent runs with `TELEGRAM_BOT_TOKEN=` (a nested agent must not stea
 `update`/`supersede`/`archive` of an `author=owner` entry and every `approve`/`reject` are refused. The prompt is
 `ops/weekly-hygiene.prompt.md`; `--dry-run` prints the exact command.
 
+Several projects can share one database: run `ops/weekly-hygiene.sh --project <name>` once per extra project
+(the default is `KB_PROJECT`). A non-default project gets its own files, so runs never overwrite each other:
+`weekly-report-<name>.md`, `weekly-passes-<name>.md`, status `weekly-<name>`, metrics `<name>.inbox.*` and lock
+`weekly-hygiene-<name>.lock`. Project-specific rules for the agent go into an optional `ops/weekly-hygiene.<name>.md`,
+which is appended to the prompt. Files named like `.env*` or `*secret*` are denied to `Read` everywhere.
+
 ### Optional: Zabbix
 
 `ops/zabbix/` holds `kb-zbx.sh` (a UserParameter helper reading the status files), `kb.conf`, `install-agent.sh` (needs

@@ -78,6 +78,17 @@ out="$(KB_CLAUDE="$T/claude-stub" "$HERE/ops/weekly-hygiene.sh" --area infra 2>&
 { grep -q "token-empty" "$T/stub-args.log" && grep -q -- "--no-session-persistence" "$T/stub-args.log"; } && ok "the headless agent runs with an empty bot token and no session persistence" || bad "stub env/args"
 out="$(KB_CLAUDE=/bin/false "$HERE/ops/weekly-hygiene.sh" 2>&1)"; rc=$?
 [[ "$(cat "$KB_STATUS_DIR/weekly.status")" == *" fail "* ]] && ok "weekly-hygiene.sh: a failing agent leaves a fail status" || bad "weekly failure status: $(cat "$KB_STATUS_DIR/weekly.status")"
+# --project: a second project in the same DB gets its own report, status, metrics and prompt add-on
+out="$("$HERE/ops/weekly-hygiene.sh" --dry-run --project side --area infra 2>&1)"
+[[ "$out" == *"KB_PROJECT=side "* && "$out" == *"project: side"* && "$out" != *"{{"* ]] && ok "weekly-hygiene --project: dry run targets the other project" || bad "weekly --project dry-run: ${out:0:300}"
+"$HERE/ops/weekly-hygiene.sh" --dry-run --project 'Bad/Name' >/dev/null 2>&1; [ $? = 2 ] && ok "weekly-hygiene --project rejects a bad name" || bad "weekly --project accepted a bad name"
+echo "SIDE-ADDON-MARKER: project-specific rule" > "$HERE/ops/weekly-hygiene.side.md"
+out="$(KB_CLAUDE="$T/claude-stub" "$HERE/ops/weekly-hygiene.sh" --project side --area infra 2>&1)"; rc=$?
+rm -f "$HERE/ops/weekly-hygiene.side.md"
+{ [ $rc = 0 ] && grep -q "stub report" "$KB_STATE_DIR/weekly-report-side.md" \
+  && [[ "$(cat "$KB_STATUS_DIR/weekly-side.status")" == *" ok project=side area=infra passes=0"* ]] \
+  && [ -f "$KB_STATUS_DIR/side.inbox.unprocessed" ] && [[ "$(cat "$KB_STATUS_DIR/weekly.status")" == *" fail "* ]] \
+  && grep -q "SIDE-ADDON-MARKER" "$T/stub-args.log"; } && ok "weekly-hygiene --project: suffixed report/status/metrics, add-on appended, default status untouched" || bad "weekly --project rc=$rc: ${out:0:300} $(cat "$KB_STATUS_DIR/weekly-side.status" 2>&1)"
 
 # 6. importer (migration JSONL -> entries)
 cp "$HERE/tests/fixtures/import-sample.jsonl" "$T/import.jsonl"

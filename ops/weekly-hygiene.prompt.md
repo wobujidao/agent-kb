@@ -6,7 +6,7 @@ MODE for this run: **{{MODE}}**.
 - `inbox`: do ONLY section 1 (up to 40 rows), then answer with a summary of at most 6 lines (rows seen; entries added,
   proposed, no lasting content; rows left). Do not do sections 2-4 and do not write the pointer entry.
 - `full`: do section 1 for whatever rows remain, then sections 2, 3 and 4. Earlier inbox passes of this run left their
-  summaries in {{STATE_DIR}}/weekly-passes.md (Read it) — include their numbers in your report.
+  summaries in {{PASSES}} (Read it) — include their numbers in your report.
 Hard rules:
 - NEVER delete, archive, expire or hide anything. You may add, supersede (non-owner entries only), verify, and mark inbox rows.
 - Entries with author=owner are NEVER changed by you: propose instead (see 1e).
@@ -69,7 +69,7 @@ keys, and entries whose title no longer matches the body. Do not fix owner entri
 the report, apply only obvious ones (supersede the stale one).
 
 ## 4. Report
-Your FINAL message is the report (the runner saves it as {{STATE_DIR}}/weekly-report.md), English, <= 60 lines:
+Your FINAL message is the report (the runner saves it as {{REPORT}}), English, <= 60 lines:
  - counts: inbox rows processed (entries added / proposed / no lasting content / left), review entries verified /
    superseded / needs a human check, contradictions found;
  - "OWNER CONFIRMATION LIST": EVERY entry from `{{KB}} list --status proposed` (not only this run's) with the question in
@@ -80,7 +80,7 @@ Your FINAL message is the report (the runner saves it as {{STATE_DIR}}/weekly-re
  - contradictions and suggested fixes for {{AREA}}.
 Then write the pointer for the next agent session (skip when there is nothing owner-relevant AND no confirmation list):
 `{{KB}} list --kind state` (look for the key) — if `kb.weekly-report.pending` exists active, `supersede` it, else
-`add --kind state --key kb.weekly-report.pending --title "weekly kb report pending" --area kb --author weekly-hygiene
+`add --kind state --key kb.weekly-report.pending --title "weekly kb report pending" --area {{PTR_AREA}} --author weekly-hygiene
  --keywords "weekly kb report, weekly check, owner confirmation, недельный отчёт, еженедельная проверка" --body "<<= 5 lines: counts, the
-confirmation questions in {{OWNER_LANG}}, path {{STATE_DIR}}/weekly-report.md; next session: relay it to the owner,
+confirmation questions in {{OWNER_LANG}}, path {{REPORT}}; next session: relay it to the owner,
 then archive this entry>"`.

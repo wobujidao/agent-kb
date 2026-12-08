@@ -735,6 +735,12 @@ Headless-агент запускается с `TELEGRAM_BOT_TOKEN=` (вложе�
 `update`/`supersede`/`archive` записи `author=owner` и любые `approve`/`reject` отклоняются. Промпт —
 `ops/weekly-hygiene.prompt.md`; `--dry-run` печатает точную команду.
 
+Несколько проектов могут жить в одной базе: запускайте `ops/weekly-hygiene.sh --project <имя>` для каждого
+дополнительного проекта (по умолчанию — `KB_PROJECT`). У проекта не по умолчанию свои файлы, и прогоны не затирают
+друг друга: `weekly-report-<имя>.md`, `weekly-passes-<имя>.md`, статус `weekly-<имя>`, метрики `<имя>.inbox.*` и
+блокировка `weekly-hygiene-<имя>.lock`. Правила, особые для проекта, кладутся в необязательный
+`ops/weekly-hygiene.<имя>.md` — он дописывается к промпту. Файлы вида `.env*` и `*secret*` закрыты для `Read` везде.
+
 ### Опционально: Zabbix
 
 В `ops/zabbix/`: `kb-zbx.sh` (помощник UserParameter, читающий файлы статуса), `kb.conf`, `install-agent.sh` (нужен sudo; ставит оба в
