@@ -276,7 +276,7 @@ def passage_text(title, keywords, body):
 def set_embedding(cur, entry_id):
     cur.execute("SELECT title, keywords, body FROM kb_entry WHERE id=%s", (entry_id,))
     r = cur.fetchone()
-    v = embed([passage_text(r["title"], r["keywords"], r["body"])])
+    v = embed([passage_text(r["title"], r["keywords"], r["body"])], timeout=15)   # a save can wait, a hook cannot (2 s)
     if v:
         cur.execute("UPDATE kb_entry SET embedding=%s::vector WHERE id=%s", (str(v[0]), entry_id))
     return bool(v)

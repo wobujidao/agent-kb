@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# kb canary. Schedule hourly. Read-only checks of the live path the session hooks depend on:
+# kb canary. Schedule hourly. Checks (read-only, except the backfill in 3) of the live path the session hooks depend on:
 #   1. DB reachable as the runtime role kb_app (admin role if kb_app is not set up yet)
 #   2. kb-embed /health answers
-#   3. active entries with NULL embedding = 0
+#   3. active entries with NULL embedding = 0 (entries saved while kb-embed was slow or down are backfilled first)
 #   4. `kb hint "$KB_CANARY_QUERY"` returns the sentinel entry (topic key $KB_CANARY_KEY; add it once, see README)
 #   5. $KB_STATE_DIR/hook-errors.log got no new lines since the previous run
 # Writes $KB_STATUS_DIR/canary.status "<epoch> ok|fail <detail>", canary.fails (consecutive failed runs; alert at
@@ -33,7 +33,12 @@ if out=$(PGPASSWORD=$(cat "$pwf") timeout 20 psql "host=$KB_DB_HOST port=$KB_DB_
     set -- $m; ( umask 022; echo "$2" > "$STATUS_DIR/.$1.tmp" && mv -f "$STATUS_DIR/.$1.tmp" "$STATUS_DIR/$1" )
   done
   # 3. embeddings
-  (( nullemb == 0 )) || problems+=("embeddings: $nullemb active entries with NULL embedding")
+  if (( nullemb > 0 )); then   # the recount decides, not the exit code: embed-missing also covers documents
+    timeout 120 "$KB_BIN" embed-missing >/dev/null 2>&1 || true
+    nullemb=$(PGPASSWORD=$(cat "$pwf") timeout 20 psql "host=$KB_DB_HOST port=$KB_DB_PORT dbname=$KB_DB_NAME user=$role connect_timeout=5" \
+              -AtX -c "SELECT count(*) FROM kb_entry WHERE status='active' AND embedding IS NULL" 2>/dev/null) || nullemb="unknown number of"
+  fi
+  [[ $nullemb == 0 ]] || problems+=("embeddings: $nullemb active entries with NULL embedding")
 else
   problems+=("db($role): $(tail -1 <<<"$out" | cut -c1-120)")
   want=""

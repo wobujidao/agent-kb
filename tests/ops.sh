@@ -44,6 +44,28 @@ out="$(KB_EMBED_HEALTH_URL=http://127.0.0.1:1/health "$HERE/ops/canary.sh" 2>&1)
 out="$(KB_CANARY_KEY=no.such.key "$HERE/ops/canary.sh" 2>&1)"; [[ "$out" == *"no active entry with topic key no.such.key"* && "$(cat "$KB_STATUS_DIR/canary.fails")" = 2 ]] && ok "canary.sh red when the sentinel is missing (fails=2)" || bad "canary sentinel: ${out:0:300}"
 "$HERE/ops/canary.sh" >/dev/null 2>&1 && [ "$(cat "$KB_STATUS_DIR/canary.fails")" = 0 ] && ok "canary.sh recovers (fails=0)" || bad "canary recovery"
 
+# 3b. vectors: a slow embedding service does not lose the vector on save; the canary backfills one that is missing
+nulls() { docker exec "$KB_TEST_CONTAINER" psql -U kb -d kb -AtX -c "select count(*) from kb_entry where status='active' and embedding is null"; }
+cat > "$T/slow.py" <<'PY'
+import http.server, os, sys, time, urllib.request
+REAL = os.environ.get("KB_EMBED_URL", "http://127.0.0.1:8411/embed")
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"])); time.sleep(4)
+        out = urllib.request.urlopen(urllib.request.Request(REAL, data=body, headers={"Content-Type": "application/json"}), timeout=60).read()
+        self.send_response(200); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+open(sys.argv[1], "w").write(str(s.server_port)); s.serve_forever()
+PY
+python3 "$T/slow.py" "$T/slow.port" & slow=$!
+for _ in $(seq 50); do [ -s "$T/slow.port" ] && break; sleep 0.1; done
+out="$(KB_EMBED_URL="http://127.0.0.1:$(cat "$T/slow.port")/embed" "$HERE/bin/kb" add --kind fact --key ops.slow.embed --area infra --title "Entry saved while the embedding service is slow" --body "Saved through a proxy that answers after four seconds." --keywords "slow embedding медленный" 2>&1)"
+kill $slow 2>/dev/null; wait $slow 2>/dev/null
+{ [[ "$out" == *" added "* && "$out" != *"no embedding"* ]] && [ "$(nulls)" = 0 ]; } && ok "kb add waits for a slow embedding service" || bad "slow embed on add: ${out:0:300}"
+docker exec "$KB_TEST_CONTAINER" psql -U kb -d kb -qAtX -c "update kb_entry set embedding=null where topic_key='ops.slow.embed'" >/dev/null
+[ "$(nulls)" = 1 ] && "$HERE/ops/canary.sh" >/dev/null 2>&1 && [ "$(nulls)" = 0 ] && ok "canary.sh backfills a missing vector and stays green" || bad "canary backfill: $(nulls) without a vector; $(cat "$KB_STATUS_DIR/canary.status")"
+
 # 4. nightly: garden report, embed-missing, export, git commit of the export directory
 out="$("$HERE/ops/nightly.sh" 2>&1)"; rc=$?
 { [ $rc = 0 ] && [ -f "$KB_EXPORT_DIR/demo--rule.md" ] && [ "$(git -C "$KB_EXPORT_DIR" rev-list --count HEAD 2>/dev/null)" = 1 ] && grep -q "REVIEW DUE" "$KB_STATE_DIR/garden-latest.txt"; } \
