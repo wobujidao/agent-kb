@@ -38,8 +38,10 @@ if [[ ! -s $KB_ADMIN_PGPASS ]]; then
 fi
 
 wait_ready() {
-  for _ in $(seq 1 60); do
-    docker exec "$NAME" pg_isready -U "$KB_DB_ADMIN_USER" -d "$KB_DB_NAME" -q 2>/dev/null && return 0
+  # over TCP on purpose: on first install the image runs a temporary init server that listens on the unix socket only
+  # and is then restarted; a socket check passes too early and the next connection is dropped
+  for _ in $(seq 1 120); do
+    docker exec "$NAME" pg_isready -h 127.0.0.1 -U "$KB_DB_ADMIN_USER" -d "$KB_DB_NAME" -q 2>/dev/null && return 0
     sleep 0.5
   done
   return 1

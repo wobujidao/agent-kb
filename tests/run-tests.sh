@@ -22,8 +22,7 @@ trap cleanup EXIT
 
 docker run -d --name "$NAME" --memory 512m -p "127.0.0.1:$PORT:5432" \
   -e POSTGRES_USER=kb -e POSTGRES_DB=kb -e POSTGRES_PASSWORD="$PW" "$IMAGE" >/dev/null || { echo "cannot start the test container"; exit 1; }
-for _ in $(seq 60); do docker exec "$NAME" pg_isready -U kb -d kb -q 2>/dev/null && break; sleep 1; done
-sleep 2   # the entrypoint restarts the server once after init
+for _ in $(seq 60); do docker exec "$NAME" pg_isready -h 127.0.0.1 -U kb -d kb -q 2>/dev/null && break; sleep 1; done
 
 mkdir -p "$T/conf" "$T/state"
 ( umask 077; printf '%s\n' "$PW" > "$T/conf/pgpass" )
