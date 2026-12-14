@@ -4,7 +4,7 @@
 #   2. kb-embed /health answers
 #   3. active entries with NULL embedding = 0 (entries saved while kb-embed was slow or down are backfilled first)
 #   4. `kb hint "$KB_CANARY_QUERY"` returns the sentinel entry (topic key $KB_CANARY_KEY; add it once, see README)
-#   5. $KB_STATE_DIR/hook-errors.log got no new lines since the previous run
+#   5. $KB_STATE_DIR/hook-errors.log: no new errors since the previous run; fewer than 3 "kb-embed down" lines (slow under load)
 # Writes $KB_STATUS_DIR/canary.status "<epoch> ok|fail <detail>", canary.fails (consecutive failed runs; alert at
 # >= 2), db.size (bytes of the database), inbox.unprocessed and inbox.oldest_age_days (owner inbox backlog).
 set -uo pipefail
@@ -60,7 +60,12 @@ cur_lines=0; [[ -f $ERRLOG ]] && cur_lines=$(wc -l < "$ERRLOG")
 seen=$(cat "$SEEN" 2>/dev/null || echo "$cur_lines")
 (( cur_lines < seen )) && seen=0                      # log was rotated/truncated
 if (( cur_lines > seen )); then
-  problems+=("hook-errors.log: $((cur_lines - seen)) new line(s), last: $(tail -1 "$ERRLOG" | cut -c1-120)")
+  # One hook that gave up waiting for a vector only lost semantic hints for one message: that is load, not an outage
+  # (a dead kb-embed fails checks 2 and 4). Alert on 3+ such lines per run, and on any other error at once.
+  new=$(tail -n +$((seen + 1)) "$ERRLOG")
+  slow=$(grep -c 'kb-embed down: semantic search off' <<<"$new"); other=$(grep -v 'kb-embed down: semantic search off' <<<"$new")
+  [[ -z $other ]] || problems+=("hook-errors.log: $(wc -l <<<"$other") new error(s), last: $(tail -1 <<<"$other" | cut -c1-120)")
+  (( slow < 3 )) || problems+=("kb-embed too slow for hooks: $slow message(s) without semantic hints since the last run")
 fi
 echo "$cur_lines" > "$SEEN"
 

@@ -13,7 +13,8 @@ Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Restart=on-failure
 RestartSec=10
 MemoryMax=4G
-Nice=5
+# Hooks wait 2 s for a vector: builds and tests on the same host must not starve the service. It is idle otherwise.
+CPUWeight=1000
 
 [Install]
 WantedBy=default.target

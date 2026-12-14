@@ -66,6 +66,16 @@ kill $slow 2>/dev/null; wait $slow 2>/dev/null
 docker exec "$KB_TEST_CONTAINER" psql -U kb -d kb -qAtX -c "update kb_entry set embedding=null where topic_key='ops.slow.embed'" >/dev/null
 [ "$(nulls)" = 1 ] && "$HERE/ops/canary.sh" >/dev/null 2>&1 && [ "$(nulls)" = 0 ] && ok "canary.sh backfills a missing vector and stays green" || bad "canary backfill: $(nulls) without a vector; $(cat "$KB_STATUS_DIR/canary.status")"
 
+# 3c. hook error log: one slow embedding reply is tolerated, three are not, any other error is reported at once
+slow_line='2026-01-01T00:00:00 hook-prompt kb-embed down: semantic search off'
+"$HERE/ops/canary.sh" >/dev/null 2>&1
+echo "$slow_line" >> "$KB_STATE_DIR/hook-errors.log"; out1="$("$HERE/ops/canary.sh" 2>&1)"; rc1=$?
+for _ in 1 2 3; do echo "$slow_line"; done >> "$KB_STATE_DIR/hook-errors.log"; out2="$("$HERE/ops/canary.sh" 2>&1)"; rc2=$?
+echo "2026-01-01T00:00:00 SessionStart OperationalError: test" >> "$KB_STATE_DIR/hook-errors.log"; out3="$("$HERE/ops/canary.sh" 2>&1)"; rc3=$?
+{ [ $rc1 = 0 ] && [ $rc2 != 0 ] && [[ "$out2" == *"too slow for hooks: 3"* ]] && [ $rc3 != 0 ] && [[ "$out3" == *"1 new error(s)"* ]]; } \
+  && ok "canary.sh: one slow reply tolerated, three reported, other errors reported" || bad "canary hook errors: $rc1 $rc2 $rc3: ${out1:0:150} | ${out2:0:150} | ${out3:0:150}"
+"$HERE/ops/canary.sh" >/dev/null 2>&1
+
 # 4. nightly: garden report, embed-missing, export, git commit of the export directory
 out="$("$HERE/ops/nightly.sh" 2>&1)"; rc=$?
 { [ $rc = 0 ] && [ -f "$KB_EXPORT_DIR/demo--rule.md" ] && [ "$(git -C "$KB_EXPORT_DIR" rev-list --count HEAD 2>/dev/null)" = 1 ] && grep -q "REVIEW DUE" "$KB_STATE_DIR/garden-latest.txt"; } \
