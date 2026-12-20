@@ -743,7 +743,15 @@ Several projects can share one database: run `ops/weekly-hygiene.sh --project <n
 (the default is `KB_PROJECT`). A non-default project gets its own files, so runs never overwrite each other:
 `weekly-report-<name>.md`, `weekly-passes-<name>.md`, status `weekly-<name>`, metrics `<name>.inbox.*` and lock
 `weekly-hygiene-<name>.lock`. Project-specific rules for the agent go into an optional `ops/weekly-hygiene.<name>.md`,
-which is appended to the prompt. Files named like `.env*` or `*secret*` are denied to `Read` everywhere.
+which is appended to the prompt. The unprefixed `inbox.*` metrics cover all projects together and are written by the
+canary only.
+
+One weekly run handles at most 240 inbox rows (5 passes + the full pass, 40 rows each). For a busier project add a
+daily `ops/weekly-hygiene.sh --project <name> --inbox-only --min 150`: it runs only the inbox passes, skips the day when
+fewer than 150 rows wait, and reports in its own status `inbox-<name>`. Keep all of these clear of any backup or reboot
+window of the host; without a database the job ends with a `fail` status.
+
+Files named like `.env*` or `*secret*` are denied to `Read` everywhere.
 
 ### Optional: Zabbix
 

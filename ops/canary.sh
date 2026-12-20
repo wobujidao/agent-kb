@@ -28,7 +28,7 @@ if out=$(PGPASSWORD=$(cat "$pwf") timeout 20 psql "host=$KB_DB_HOST port=$KB_DB_
          -AtX -F ' ' -c "$q" 2>&1); then
   read -r who dbsize nullemb inbox_n inbox_days want <<<"$out"
   [[ $who == "$role" ]] || problems+=("db: connected as '$who' not $role")
-  # metrics for Zabbix (inbox.* also written by weekly-hygiene.sh with the same meaning; canary keeps them hourly-fresh)
+  # metrics for Zabbix (inbox.*: ALL projects together, canary is the only writer; per-project <p>.inbox.* come from weekly-hygiene.sh)
   for m in "db.size $dbsize" "inbox.unprocessed $inbox_n" "inbox.oldest_age_days $inbox_days"; do
     set -- $m; ( umask 022; echo "$2" > "$STATUS_DIR/.$1.tmp" && mv -f "$STATUS_DIR/.$1.tmp" "$STATUS_DIR/$1" )
   done

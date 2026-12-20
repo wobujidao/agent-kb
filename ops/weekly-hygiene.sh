@@ -2,12 +2,15 @@
 # kb weekly hygiene: a headless `claude -p` run turns the owner inbox into entries/proposals (several capped passes
 # until the inbox is empty), then one full pass: review queue + one area's contradictions + report.
 # Output: $KB_STATE_DIR/weekly-report.md (+ weekly-passes.md). Schedule weekly (see README).
-#   ops/weekly-hygiene.sh [--dry-run] [--area <area>] [--project <name>]
+#   ops/weekly-hygiene.sh [--dry-run] [--area <area>] [--project <name>] [--inbox-only [--min N]]
 # --project runs the pass for another project in the same DB (default: $KB_PROJECT). A project other than the
-# default gets suffixed files: weekly-report-<p>.md, weekly-passes-<p>.md, status weekly-<p>, metrics <p>.inbox.*,
+# default gets suffixed files: weekly-report-<p>.md, weekly-passes-<p>.md, status weekly-<p>,
 # lock weekly-hygiene-<p>.lock; an optional ops/weekly-hygiene.<p>.md is appended to the prompt (project-specific rules).
 # Status for monitoring: $KB_STATUS_DIR/weekly.status ("<epoch> ok|fail <detail>", written on EVERY exit, also on a
-# crash) and weekly.last_ok (same writer as ops/lib.sh); metrics: inbox.oldest_age_days, inbox.unprocessed.
+# crash) and weekly.last_ok (same writer as ops/lib.sh); metrics: <project>.inbox.oldest_age_days,
+# <project>.inbox.unprocessed. The unprefixed inbox.* files cover ALL projects and belong to canary.sh alone.
+# --inbox-only: only the inbox passes, for a busy project between the weekly runs; skipped while fewer than N rows wait
+# (--min, default 1). Writes status inbox[-<p>] and inbox-passes[-<p>].md; the weekly status and report stay untouched.
 # --dry-run prints the exact command and the first lines of the prompt, runs nothing and writes no status.
 # Config: KB_CLAUDE (the claude binary; tests use a stub), KB_WEEKLY_MODEL (default sonnet), KB_WEEKLY_MAX_PASSES (5),
 # KB_WEEKLY_READ_PATHS (space-separated path globs the agent may Read, default: $KB_STATE_DIR/**),
@@ -16,11 +19,13 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 source "$HERE/ops/lib.sh"                       # config, write_status, STATUS_DIR
 STATE="$KB_STATE_DIR"; mkdir -p "$STATE"
-DRY=0; AREA=""; P="$KB_PROJECT"; MAX_PASSES=${KB_WEEKLY_MAX_PASSES:-5}
-while [ $# -gt 0 ]; do case "$1" in --dry-run) DRY=1;; --area) AREA="$2"; shift;; --project) P="$2"; shift;; *) echo "unknown arg $1" >&2; exit 2;; esac; shift; done
+DRY=0; ONLY=0; MIN=1; AREA=""; P="$KB_PROJECT"; MAX_PASSES=${KB_WEEKLY_MAX_PASSES:-5}
+while [ $# -gt 0 ]; do case "$1" in --dry-run) DRY=1;; --area) AREA="$2"; shift;; --project) P="$2"; shift;; --inbox-only) ONLY=1;; --min) MIN="$2"; shift;; *) echo "unknown arg $1" >&2; exit 2;; esac; shift; done
+case "$MIN" in *[!0-9]*|"") echo "bad --min" >&2; exit 2;; esac
 case "$P" in *[!a-z0-9_-]*|"") echo "bad project name" >&2; exit 2;; esac
-if [ "$P" = "$KB_PROJECT" ]; then SUF=""; MP=""; else SUF="-$P"; MP="$P."; fi
+if [ "$P" = "$KB_PROJECT" ]; then SUF=""; else SUF="-$P"; fi
 REPORT="$STATE/weekly-report$SUF.md"; PASSES="$STATE/weekly-passes$SUF.md"
+JOB=weekly; [ "$ONLY" = 0 ] || { JOB=inbox; PASSES="$STATE/inbox-passes$SUF.md"; }
 
 KB="$KB_BIN"; CLAUDE="${KB_CLAUDE:-claude}"     # KB_CLAUDE: a stub for tests (always by explicit path, never by PATH order)
 MODEL="${KB_WEEKLY_MODEL:-sonnet}"
@@ -66,20 +71,27 @@ fi
 
 # ---- real run: status is written on every exit path
 STATUS_DONE=0
-status() { write_status "weekly$SUF" "$1" "$2" 2>>"$STATE/weekly-hygiene.log" || true; STATUS_DONE=1; }
+status() { write_status "$JOB$SUF" "$1" "$2" 2>>"$STATE/weekly-hygiene.log" || true; STATUS_DONE=1; }
 metric() { # metric <name> <value>: atomic, world-readable (the zabbix agent cannot enter $HOME)
   local um; um=$(umask); umask 022
   { echo "$2" > "$STATUS_DIR/.$1.tmp" && mv -f "$STATUS_DIR/.$1.tmp" "$STATUS_DIR/$1"; } 2>>"$STATE/weekly-hygiene.log" || true
   umask "$um"
 }
-inbox_metrics() { metric "${MP}inbox.oldest_age_days" "$("$KB" -p "$P" inbox --oldest-age 2>/dev/null || echo -1)"
-                  metric "${MP}inbox.unprocessed" "$("$KB" -p "$P" inbox --count 2>/dev/null || echo -1)"; }
+inbox_metrics() { metric "$P.inbox.oldest_age_days" "$("$KB" -p "$P" inbox --oldest-age 2>/dev/null || echo -1)"
+                  metric "$P.inbox.unprocessed" "$("$KB" -p "$P" inbox --count 2>/dev/null || echo -1)"; }
 trap 'rc=$?; [ "$STATUS_DONE" = 1 ] || status fail "crashed rc=$rc area=$AREA (see $STATE/weekly-hygiene.log)"' EXIT
 
 exec 9>"$STATE/weekly-hygiene$SUF.lock"; flock -n 9 || { echo "already running" >&2; STATUS_DONE=1; exit 1; }
 OUT="$(mktemp "$STATE/weekly-report$SUF.XXXXXX")"; : > "$PASSES"
 trap 'rc=$?; rm -f "$OUT"; [ "$STATUS_DONE" = 1 ] || status fail "crashed rc=$rc area=$AREA (see $STATE/weekly-hygiene.log)"' EXIT
+# no database -> no run: fail loudly instead of letting the model report "nothing done" under an ok status
+for try in 1 2 3 4 5 6; do
+  left=$("$KB" -p "$P" inbox --count 2>/dev/null) && [[ "$left" =~ ^[0-9]+$ ]] && break
+  left=""; [ "$try" = 6 ] || sleep "${KB_WEEKLY_DB_WAIT:-30}"
+done
+[ -n "$left" ] || { status fail "kb database unreachable, nothing processed; area=$AREA"; exit 1; }
 inbox_metrics
+if [ "$ONLY" = 1 ] && [ "$left" -lt "$MIN" ]; then status ok "project=$P skipped: $left unprocessed < $MIN"; exit 0; fi
 
 passes=0; prev=-1
 while :; do
@@ -91,15 +103,22 @@ while :; do
   if pass_out="$(run_claude inbox 2)"; then
     printf '## inbox pass %s (before: %s unprocessed)\n%s\n\n' "$passes" "$left" "$pass_out" >> "$PASSES"
   else
-    inbox_metrics; status fail "inbox pass $passes failed or hit its budget; remaining=$("$KB" -p "$P" inbox --count 2>/dev/null || echo ?) area=$AREA"; exit 1
+    inbox_metrics; status fail "inbox pass $passes failed or hit its budget; remaining=$("$KB" -p "$P" inbox --count 2>/dev/null || echo '?') area=$AREA"; exit 1
   fi
 done
+
+if [ "$ONLY" = 1 ]; then
+  inbox_metrics; remaining=$("$KB" -p "$P" inbox --count 2>/dev/null || echo '?')
+  [[ "$remaining" =~ ^[0-9]+$ ]] || { status fail "kb database lost during the run; passes=$passes"; exit 1; }
+  status ok "project=$P passes=$passes inbox_remaining=$remaining"; exit 0
+fi
 
 if ! run_claude full 3 > "$OUT"; then
   inbox_metrics; status fail "full pass failed or hit its budget; inbox passes=$passes area=$AREA"; exit 1
 fi
 inbox_metrics
-remaining=$("$KB" -p "$P" inbox --count 2>/dev/null || echo ?); oldest=$("$KB" -p "$P" inbox --oldest-age 2>/dev/null || echo ?)
+remaining=$("$KB" -p "$P" inbox --count 2>/dev/null || echo '?'); oldest=$("$KB" -p "$P" inbox --oldest-age 2>/dev/null || echo '?')
 printf '\n---\nINBOX AFTER THIS RUN: %s unprocessed, oldest %s days (passes: %s)\n' "$remaining" "$oldest" "$passes" >> "$OUT"
 mv "$OUT" "$REPORT"
+[[ "$remaining" =~ ^[0-9]+$ ]] || { status fail "kb database lost during the run; passes=$passes area=$AREA"; exit 1; }
 status ok "${SUF:+project=$P }area=$AREA passes=$passes inbox_remaining=$remaining oldest_age_d=$oldest"

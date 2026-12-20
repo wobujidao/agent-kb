@@ -122,6 +122,25 @@ rm -f "$HERE/ops/weekly-hygiene.side.md"
   && [ -f "$KB_STATUS_DIR/side.inbox.unprocessed" ] && [[ "$(cat "$KB_STATUS_DIR/weekly.status")" == *" fail "* ]] \
   && grep -q "SIDE-ADDON-MARKER" "$T/stub-args.log"; } && ok "weekly-hygiene --project: suffixed report/status/metrics, add-on appended, default status untouched" || bad "weekly --project rc=$rc: ${out:0:300} $(cat "$KB_STATUS_DIR/weekly-side.status" 2>&1)"
 
+# the unprefixed inbox.* metrics cover all projects and belong to the canary: a weekly run must not touch them
+[ -f "$KB_STATUS_DIR/demo.inbox.unprocessed" ] && ok "weekly-hygiene writes per-project inbox metrics for the default project too" || bad "no demo.inbox.unprocessed"
+echo 77 > "$KB_STATUS_DIR/inbox.unprocessed"
+KB_CLAUDE="$T/claude-stub" "$HERE/ops/weekly-hygiene.sh" --area infra >/dev/null 2>&1
+[ "$(cat "$KB_STATUS_DIR/inbox.unprocessed")" = 77 ] && ok "weekly-hygiene leaves the all-projects inbox metric to the canary" || bad "weekly overwrote inbox.unprocessed"
+# no database: a fail status, the agent is never started
+: > "$T/stub-args.log"
+KB_DSN="host=127.0.0.1 port=1 dbname=kb user=x password=y connect_timeout=1" KB_WEEKLY_DB_WAIT=0 KB_CLAUDE="$T/claude-stub" "$HERE/ops/weekly-hygiene.sh" --area infra >/dev/null 2>&1; rc=$?
+{ [ $rc != 0 ] && [[ "$(cat "$KB_STATUS_DIR/weekly.status")" == *" fail kb database unreachable"* ]] && [ ! -s "$T/stub-args.log" ]; } && ok "weekly-hygiene: database down -> fail status, no agent run" || bad "weekly db down rc=$rc: $(cat "$KB_STATUS_DIR/weekly.status")"
+# --inbox-only: skipped below --min, otherwise inbox passes only, with a status of its own
+weekly_before="$(cat "$KB_STATUS_DIR/weekly.status")"
+tagp 7102 | KB_OWNER_IDS=100200 "$KB" hook-prompt >/dev/null 2>&1
+KB_CLAUDE="$T/claude-stub" "$HERE/ops/weekly-hygiene.sh" --inbox-only --min 5 >/dev/null 2>&1
+{ [[ "$(cat "$KB_STATUS_DIR/inbox.status")" == *" ok "*"skipped"* ]] && [ "$("$KB" inbox --count)" = 1 ]; } && ok "weekly-hygiene --inbox-only: skipped below --min" || bad "inbox-only skip: $(cat "$KB_STATUS_DIR/inbox.status" 2>&1)"
+: > "$T/stub-args.log"
+KB_CLAUDE="$T/claude-stub" "$HERE/ops/weekly-hygiene.sh" --inbox-only >/dev/null 2>&1; rc=$?
+{ [ $rc = 0 ] && [[ "$(cat "$KB_STATUS_DIR/inbox.status")" == *" passes=1 inbox_remaining=0"* ]] && [ "$(grep -c -- "--no-session-persistence" "$T/stub-args.log")" = 1 ] \
+  && [ "$(cat "$KB_STATUS_DIR/weekly.status")" = "$weekly_before" ]; } && ok "weekly-hygiene --inbox-only: inbox passes only, weekly status untouched" || bad "inbox-only rc=$rc: $(cat "$KB_STATUS_DIR/inbox.status" 2>&1)"
+
 # 6. importer (migration JSONL -> entries)
 cp "$HERE/tests/fixtures/import-sample.jsonl" "$T/import.jsonl"
 # the secret-shaped value is generated here so the repo never carries one

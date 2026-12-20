@@ -9,7 +9,7 @@
 #   kb-zbx.sh canary fails                          -> consecutive failed canary runs
 #   kb-zbx.sh db size                               -> bytes of the kb database (refreshed hourly by canary)
 #   kb-zbx.sh inbox days|count                      -> age in days of the oldest unprocessed owner inbox message / count
-#                                                      (canary hourly + weekly-hygiene.sh; -1 = could not be computed)
+#                                                      (all projects, canary hourly; -1 = could not be computed)
 # weekly (ops/weekly-hygiene.sh): no status file yet = never ran -> not supported (no false alarm before the 1st run)
 D=${KB_STATUS_DIR:-/var/lib/kb-monitor}
 now=$(date +%s)
